@@ -87,13 +87,13 @@ try {
 
 That writes `dist/quest-companion.wasm`. Run the packager from the Sunbird checkout: the plugin repository's Cargo config selects the WebAssembly target for its own builds. `plugin-pack` shrinks the module with `wasm-opt`, wraps it as a WebAssembly component, checks its imports against the declared grant, and preserves the plugin manifest.
 
-For the host-side logic tests:
+For the host-side logic tests, run from the directory that contains the clone so the plugin's WebAssembly Cargo config does not apply:
 
 ```powershell
-cargo test --target x86_64-pc-windows-msvc -p quest-companion --lib
+cargo +nightly-2026-11-20 test --manifest-path sunbird-quest-companion\Cargo.toml --target x86_64-pc-windows-msvc -p quest-companion --lib
 ```
 
-Use the native host triple for your machine. The override is needed because `.cargo/config.toml` selects the WebAssembly target for plugin builds.
+Use the native host triple for your machine (`x86_64-unknown-linux-gnu` on x86-64 Linux, or `aarch64-apple-darwin` on Apple silicon, for example). No host test touches Discord or Sunbird.
 
 ## Verification
 
