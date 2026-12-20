@@ -42,17 +42,17 @@ jobs:
       - name: Build WebAssembly component
         run: |
           cd "$RUNNER_TEMP/sunbird"
-          cargo run --release -p plugin-pack -- "$GITHUB_WORKSPACE/quest-companion" --out "$GITHUB_WORKSPACE/dist"
-          ls -lh "$GITHUB_WORKSPACE/dist/quest-companion.wasm"
+          cargo run --release -p plugin-pack -- "$GITHUB_WORKSPACE/discord-quests" --out "$GITHUB_WORKSPACE/dist"
+          ls -lh "$GITHUB_WORKSPACE/dist/discord-quests.wasm"
 
       - name: Test pure model logic
         working-directory: ${{ runner.temp }}
-        run: cargo +nightly-2026-11-20 test --manifest-path "$GITHUB_WORKSPACE/Cargo.toml" --target x86_64-unknown-linux-gnu -p quest-companion --lib
+        run: cargo +nightly-2026-11-20 test --manifest-path "$GITHUB_WORKSPACE/Cargo.toml" --target x86_64-unknown-linux-gnu -p discord-quests --lib
 
       - uses: actions/upload-artifact@v4
         with:
-          name: quest-companion-wasm
-          path: dist/quest-companion.wasm
+          name: discord-quests-wasm
+          path: dist/discord-quests.wasm
           if-no-files-found: error
 
       - name: Attach plugin to tagged release
@@ -60,5 +60,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --generate-notes --title "Quest Companion $GITHUB_REF_NAME"
-          gh release upload "$GITHUB_REF_NAME" dist/quest-companion.wasm --clobber
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --generate-notes --title "Discord Quests $GITHUB_REF_NAME"
+          gh release upload "$GITHUB_REF_NAME" dist/discord-quests.wasm --clobber

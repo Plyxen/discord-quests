@@ -64,7 +64,7 @@ use crate::model::{
 };
 
 const QUEST_PATH: &str = "/quests/@me";
-const PAGE_TITLE: &str = "Quest Companion";
+const PAGE_TITLE: &str = "Discord Quests";
 const VIEWS: [QuestView; 4] = [
    QuestView::Active,
    QuestView::Ready,
@@ -606,19 +606,19 @@ async fn open_from_entry(view: QuestView) -> Outcome {
                   &format!("could not open the quest board: {error}"),
                );
                Outcome::Reply(format!(
-                  "Quest Companion couldn't open the board ({error})."
+                  "Discord Quests couldn't open the board ({error})."
                ))
             },
          }
       },
       Err(error) => {
          write(Level::Warn, &format!("quest request failed: {error:?}"));
-         Outcome::Reply(format!("Quest Companion: {}", error.user_message()))
+         Outcome::Reply(format!("Discord Quests: {}", error.user_message()))
       },
    }
 }
 
-struct QuestCompanion;
+struct DiscordQuests;
 
 #[sunbird_sdk::plugin(
    tags: Hook,
@@ -627,7 +627,7 @@ struct QuestCompanion;
    version: "0.1.0",
    author: "Plyxen",
 )]
-impl Plugin for QuestCompanion {
+impl Plugin for DiscordQuests {
    async fn init() -> Result<(), String> {
       let command = declare_command(
          Hook::QuestsCommand.into(),

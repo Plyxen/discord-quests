@@ -1,4 +1,4 @@
-# Quest Companion for Sunbird
+# Discord Quests for Sunbird
 
 A native Rust plugin for [Sunbird](https://github.com/sunbird-tools/sunbird), Discord Phoenix's client mod platform. It adds a read-only quest board inside Discord:
 
@@ -34,26 +34,26 @@ Only the `discord_read` grant is declared. That means the plugin can read throug
 
 ## Install
 
-1. Download `quest-companion.wasm` from the latest GitHub release.
+1. Download `discord-quests.wasm` from the latest GitHub release.
 2. In Sunbird, open **Settings → Sunbird → Plugins** and install the file.
-3. Enable **Quest Companion** if it is not enabled already.
+3. Enable **Discord Quests** if it is not enabled already.
 4. Run `/quests` in any channel, or click **Open quest board** on the plugin's settings page. The result opens in a plugin page, not as a public message.
 
 Built against `sunbird-sdk` 0.8.5 from revision `220e94fc747a22fed05198b339833e2dec00d930`. The packaged component was loaded and exercised on Windows desktop with the locally installed Sunbird prerelease build `2026.12.18.1602-94d53a138-pre.1797609764`. Phones and other desktop platforms have not been exercised here.
 
 ## Privacy and permissions
 
-Quest Companion makes one read request when you run `/quests` or press **Refresh**. The response stays in memory so the board can redraw when you switch filters. It is not written to plugin storage, logged, or sent anywhere else. Error logs contain only a failure category and HTTP status.
+Discord Quests makes one read request when you run `/quests` or press **Refresh**. The response stays in memory so the board can redraw when you switch filters. It is not written to plugin storage, logged, or sent anywhere else. Error logs contain only a failure category and HTTP status.
 
 Sunbird shows the requested grant on the plugin's page. The plugin declares `discord_read` only. It has no HTTP, Discord write, gateway rewrite, message sending, or native-code grant.
 
 ## Project layout
 
 ```text
-sunbird-quest-companion/
+discord-quests/
 ├── Cargo.toml                    workspace, pinned Sunbird SDK revision
 ├── rust-toolchain.toml           Sunbird's pinned nightly for WebAssembly
-├── quest-companion/
+├── discord-quests/
 │   ├── Cargo.toml                the plugin crate
 │   └── src/
 │       ├── lib.rs                exposes the model to host tests
@@ -73,24 +73,24 @@ Prerequisites:
 - A checkout of [Sunbird](https://github.com/sunbird-tools/sunbird) to build its `plugin-pack` tool, or a compatible installed `plugin-pack`.
 
 ```powershell
-git clone https://github.com/Plyxen/sunbird-quest-companion.git
+git clone https://github.com/Plyxen/discord-quests.git
 git clone https://github.com/sunbird-tools/sunbird.git sunbird
 
 $env:WASM_OPT = "C:\path\to\binaryen\bin\wasm-opt.exe"
 Push-Location sunbird
 try {
-   cargo run --release -p plugin-pack -- ..\sunbird-quest-companion\quest-companion --out ..\sunbird-quest-companion\dist
+   cargo run --release -p plugin-pack -- ..\discord-quests\discord-quests --out ..\discord-quests\dist
 } finally {
    Pop-Location
 }
 ```
 
-That writes `dist/quest-companion.wasm`. Run the packager from the Sunbird checkout: the plugin repository's Cargo config selects the WebAssembly target for its own builds. `plugin-pack` shrinks the module with `wasm-opt`, wraps it as a WebAssembly component, checks its imports against the declared grant, and preserves the plugin manifest.
+That writes `dist/discord-quests.wasm`. Run the packager from the Sunbird checkout: the plugin repository's Cargo config selects the WebAssembly target for its own builds. `plugin-pack` shrinks the module with `wasm-opt`, wraps it as a WebAssembly component, checks its imports against the declared grant, and preserves the plugin manifest.
 
 For the host-side logic tests, run from the directory that contains the clone so the plugin's WebAssembly Cargo config does not apply:
 
 ```powershell
-cargo +nightly-2026-11-20 test --manifest-path sunbird-quest-companion\Cargo.toml --target x86_64-pc-windows-msvc -p quest-companion --lib
+cargo +nightly-2026-11-20 test --manifest-path discord-quests\Cargo.toml --target x86_64-pc-windows-msvc -p discord-quests --lib
 ```
 
 Use the native host triple for your machine (`x86_64-unknown-linux-gnu` on x86-64 Linux, or `aarch64-apple-darwin` on Apple silicon, for example). No host test touches Discord or Sunbird.
@@ -100,7 +100,7 @@ Use the native host triple for your machine (`x86_64-unknown-linux-gnu` on x86-6
 - Ten host unit tests cover timestamp parsing, deadline and duration formatting, task labels and progress, status classification, view filtering and ordering, and summary text.
 - `plugin-pack` built the component cleanly and reported manifest version `0.1.0` by author `Plyxen`.
 - The locally installed Sunbird loaded it as enabled and supported with an empty error field, and reported only the `discord-read` permission.
-- Sunbird listed `/quests` as registered by `quest-companion`.
+- Sunbird listed `/quests` as registered by `discord-quests`.
 - Triggering the board through the plugin's settings button made the real read request and rendered the returned quests. Aggregate checks confirmed that names, tasks, rewards, deadlines, progress values, and Orb quantities were populated. The temporary diagnostic counters used for that check were removed from the release build.
 - The filter and Refresh controls share the tested rendering path, but were not clicked through on the live desktop session.
 

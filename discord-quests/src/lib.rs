@@ -1,4 +1,4 @@
-//! Quest Companion, a read-only quest board for Sunbird.
+//! Discord Quests, a read-only quest board for Sunbird.
 
 pub mod model;
 

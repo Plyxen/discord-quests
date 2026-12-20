@@ -1,5 +1,5 @@
 [workspace]
-members = ["quest-companion"]
+members = ["discord-quests"]
 resolver = "3"
 
 [workspace.package]

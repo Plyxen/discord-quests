@@ -1,5 +1,5 @@
 [package]
-name = "quest-companion"
+name = "discord-quests"
 description = "A read-only quest board for Sunbird"
 edition.workspace = true
 license.workspace = true
