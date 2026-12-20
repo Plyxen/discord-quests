@@ -30,16 +30,18 @@ jobs:
           tar -xzf binaryen.tar.gz -C .tools/binaryen
           echo "WASM_OPT=$(find "$PWD/.tools/binaryen" -name wasm-opt -type f | head -n 1)" >> "$GITHUB_ENV"
 
-      - name: Check out Sunbird packager
-        uses: actions/checkout@v4
-        with:
-          repository: sunbird-tools/sunbird
-          ref: 220e94fc747a22fed05198b339833e2dec00d930
-          path: .tools/sunbird
+      - name: Check out Sunbird packager outside the plugin workspace
+        env:
+          SUNBIRD_REV: 220e94fc747a22fed05198b339833e2dec00d930
+        run: |
+          git init "$RUNNER_TEMP/sunbird"
+          git -C "$RUNNER_TEMP/sunbird" remote add origin https://github.com/sunbird-tools/sunbird.git
+          git -C "$RUNNER_TEMP/sunbird" fetch --depth 1 origin "$SUNBIRD_REV"
+          git -C "$RUNNER_TEMP/sunbird" checkout --detach FETCH_HEAD
 
       - name: Build WebAssembly component
         run: |
-          cd .tools/sunbird
+          cd "$RUNNER_TEMP/sunbird"
           cargo run --release -p plugin-pack -- "$GITHUB_WORKSPACE/quest-companion" --out "$GITHUB_WORKSPACE/dist"
           ls -lh "$GITHUB_WORKSPACE/dist/quest-companion.wasm"
 
