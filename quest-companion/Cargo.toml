@@ -1,0 +1,13 @@
+[package]
+name = "quest-companion"
+description = "A read-only quest board for Sunbird"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+sunbird-sdk.workspace = true

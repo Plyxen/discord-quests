@@ -1,0 +1,61 @@
+name: Build plugin
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Sunbird Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-20
+          targets: wasm32-unknown-unknown
+          components: rust-src
+
+      - name: Install Binaryen 134.a
+        run: |
+          curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-x86_64-linux.tar.gz -o binaryen.tar.gz
+          mkdir -p .tools/binaryen
+          tar -xzf binaryen.tar.gz -C .tools/binaryen
+          echo "WASM_OPT=$(find "$PWD/.tools/binaryen" -name wasm-opt -type f | head -n 1)" >> "$GITHUB_ENV"
+
+      - name: Check out Sunbird packager
+        uses: actions/checkout@v4
+        with:
+          repository: sunbird-tools/sunbird
+          ref: 220e94fc747a22fed05198b339833e2dec00d930
+          path: .tools/sunbird
+
+      - name: Build WebAssembly component
+        run: |
+          cd .tools/sunbird
+          cargo run --release -p plugin-pack -- "$GITHUB_WORKSPACE/quest-companion" --out "$GITHUB_WORKSPACE/dist"
+          ls -lh "$GITHUB_WORKSPACE/dist/quest-companion.wasm"
+
+      - name: Test pure model logic
+        run: cargo test --target x86_64-unknown-linux-gnu -p quest-companion --lib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quest-companion-wasm
+          path: dist/quest-companion.wasm
+          if-no-files-found: error
+
+      - name: Attach plugin to tagged release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --generate-notes --title "Quest Companion $GITHUB_REF_NAME"
+          gh release upload "$GITHUB_REF_NAME" dist/quest-companion.wasm --clobber
