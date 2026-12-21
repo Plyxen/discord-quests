@@ -1,4 +1,4 @@
-//! Discord Quests, a read-only quest board for Sunbird.
+//! Discord Quests, a quest board for Sunbird with optional quest automation (off by default).
 
 pub mod model;
 
