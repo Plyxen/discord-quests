@@ -27,9 +27,15 @@ use sunbird::plugin::{
       send,
    },
    host::{
+      current_user,
       defer,
       now,
       sleep,
+   },
+   http::{
+      Method as HttpMethod,
+      Request as HttpRequest,
+      fetch_with_redirects,
    },
    json::Value,
    log::{
@@ -652,11 +658,12 @@ const IDLE_POLL_MS: u64 = 60_000;
 /// which rewards were already tried, and which messages it has already logged.
 #[derive(Default)]
 struct AutoState {
-   last_video:  HashMap<String, u64>,
-   last_beat:   HashMap<String, u64>,
-   claim_tried: HashSet<String>,
-   logged:      HashSet<String>,
-   was_on:      Option<bool>,
+   last_video:        HashMap<String, u64>,
+   last_beat:         HashMap<String, u64>,
+   claim_tried:       HashSet<String>,
+   achievement_tried: HashSet<String>,
+   logged:            HashSet<String>,
+   was_on:            Option<bool>,
 }
 
 fn json_string(value: &str) -> String {
@@ -718,6 +725,10 @@ enum AutoTask {
       app_id:  String,
       target:  f64,
       current: f64,
+   },
+   Achievement {
+      app_id: String,
+      target: f64,
    },
    Unsupported {
       keys: String,
@@ -784,12 +795,23 @@ fn raw_tasks(config: &Value) -> Vec<(String, Value)> {
    Vec::new()
 }
 
-fn play_app_id(config: &Value, task: &Value) -> Option<String> {
+fn first_id(value: &Value, paths: &[&[&str]]) -> Option<String> {
+   paths.iter().find_map(|path| {
+      let found = field(value, path)?;
+      found
+         .text()
+         .filter(|text| !text.trim().is_empty())
+         .or_else(|| found.unsigned().map(|number| number.to_string()))
+         .or_else(|| found.integer().map(|number| number.to_string()))
+   })
+}
+
+fn task_app_id(config: &Value, task: &Value) -> Option<String> {
    let from_task = task
       .get("applications")
       .and_then(|apps| apps.items().into_iter().next())
-      .and_then(|app| first_text(&app, &[&["id"], &["application_id"]]));
-   from_task.or_else(|| config.get("application").and_then(|app| first_text(&app, &[&["id"]])))
+      .and_then(|app| first_id(&app, &[&["id"], &["application_id"]]));
+   from_task.or_else(|| config.get("application").and_then(|app| first_id(&app, &[&["id"]])))
 }
 
 fn pick_task(config: &Value, status: Option<&Value>) -> AutoTask {
@@ -811,21 +833,318 @@ fn pick_task(config: &Value, status: Option<&Value>) -> AutoTask {
          }
       }
    }
-   if let Some((_, task)) = tasks.iter().find(|(found, _)| found == "PLAY_ON_DESKTOP")
-      && let Some(app_id) = play_app_id(config, task)
-   {
+   if let Some((_, task)) = tasks.iter().find(|(found, _)| found == "PLAY_ON_DESKTOP") {
       let target = first_number(task, &[&["target"]]).unwrap_or(0.0);
       if target > 0.0 {
-         return AutoTask::Play {
-            app_id,
-            target,
-            current: progress_of(status, "PLAY_ON_DESKTOP"),
+         if let Some(app_id) = task_app_id(config, task) {
+            return AutoTask::Play {
+               app_id,
+               target,
+               current: progress_of(status, "PLAY_ON_DESKTOP"),
+            };
+         }
+         return AutoTask::Unsupported {
+            keys: if keys.is_empty() { "no task".to_owned() } else { keys },
+         };
+      }
+   }
+   if let Some((_, task)) = tasks.iter().find(|(found, _)| found == "ACHIEVEMENT_IN_ACTIVITY") {
+      let target = first_number(task, &[&["target"]]).unwrap_or(0.0);
+      if target > 0.0 {
+         if let Some(app_id) = task_app_id(config, task)
+            && app_id.bytes().all(|byte| byte.is_ascii_digit())
+         {
+            return AutoTask::Achievement { app_id, target };
+         }
+         return AutoTask::Unsupported {
+            keys: if keys.is_empty() { "no task".to_owned() } else { keys },
          };
       }
    }
    AutoTask::Unsupported {
       keys: if keys.is_empty() { "no task".to_owned() } else { keys },
    }
+}
+
+fn url_encode(text: &str) -> String {
+   let mut out = String::with_capacity(text.len());
+   for byte in text.bytes() {
+      if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+         out.push(char::from(byte));
+      } else {
+         out.push_str(&format!("%{byte:02X}"));
+      }
+   }
+   out
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+   match byte {
+      b'0'..=b'9' => Some(byte - b'0'),
+      b'a'..=b'f' => Some(byte - b'a' + 10),
+      b'A'..=b'F' => Some(byte - b'A' + 10),
+      _ => None,
+   }
+}
+
+fn percent_decode(text: &str) -> String {
+   let bytes = text.as_bytes();
+   let mut out = Vec::with_capacity(bytes.len());
+   let mut at = 0;
+   while at < bytes.len() {
+      if bytes[at] == b'%'
+         && at + 2 < bytes.len()
+         && let (Some(high), Some(low)) = (hex_digit(bytes[at + 1]), hex_digit(bytes[at + 2]))
+      {
+         out.push(high * 16 + low);
+         at += 3;
+      } else {
+         out.push(bytes[at]);
+         at += 1;
+      }
+   }
+   String::from_utf8_lossy(&out).into_owned()
+}
+
+fn authorization_code(location: &str) -> Option<String> {
+   let query = location
+      .split_once('?')
+      .map_or(location, |(_, rest)| rest)
+      .split('#')
+      .next()
+      .unwrap_or("");
+   query.split('&').find_map(|pair| {
+      let (key, value) = pair.split_once('=')?;
+      (key == "code")
+         .then(|| percent_decode(value))
+         .filter(|code| !code.is_empty())
+   })
+}
+
+fn api_reason(parsed: Option<&Value>, status: u16) -> String {
+   parsed
+      .and_then(|root| {
+         first_text(root, &[&["message"]])
+            .or_else(|| first_text(root, &[&["error"]]))
+      })
+      .map_or_else(
+         || format!("HTTP {status}"),
+         |line| {
+            let clean = clean_label(&line, "error");
+            if clean.chars().count() > 90 {
+               clean.chars().take(90).collect()
+            } else {
+               clean
+            }
+         },
+      )
+}
+
+async fn discord_json(
+   method: WriteMethod,
+   path: String,
+   body: Option<String>,
+) -> Result<(u16, Option<Value>), String> {
+   let response = send(Write {
+      method,
+      path,
+      body,
+   })
+   .await
+   .map_err(|error| format!("{error:?}"))?;
+   Ok((response.status, Value::parse(&response.body)))
+}
+
+/// The ids of OAuth grants this app already has on the signed-in account.
+async fn oauth_grants_for(app_id: &str) -> Result<HashSet<String>, String> {
+   let response = get("/oauth2/tokens".to_owned())
+      .await
+      .map_err(|error| format!("{error:?}"))?;
+   if !(200..300).contains(&response.status) {
+      return Err(format!("HTTP {}", response.status));
+   }
+   let root = Value::parse(&response.body).ok_or_else(|| "unreadable token list".to_owned())?;
+   let mut ids = HashSet::new();
+   for token in root.items() {
+      if first_id(&token, &[&["application", "id"]]).as_deref() == Some(app_id)
+         && let Some(id) = first_id(&token, &[&["id"]])
+      {
+         ids.insert(id);
+      }
+   }
+   Ok(ids)
+}
+
+/// Revokes only grants for `app_id` that were not in the snapshot taken before authorizing.
+async fn cleanup_oauth_grants(
+   app_id: &str,
+   before: &HashSet<String>,
+   account: u64,
+) -> Result<(), String> {
+   if current_user() != Some(account) {
+      return Err("account changed; left OAuth grants alone".to_owned());
+   }
+   let after = oauth_grants_for(app_id)
+      .await
+      .map_err(|error| format!("could not list grants again ({error})"))?;
+   for id in after {
+      if before.contains(&id) {
+         continue;
+      }
+      if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+         return Err("a new grant id had an unexpected form; left it alone".to_owned());
+      }
+      let (status, parsed) = discord_json(WriteMethod::Delete, format!("/oauth2/tokens/{id}"), None)
+         .await
+         .map_err(|error| format!("revoking a new grant failed: {error}"))?;
+      if !(200..300).contains(&status) {
+         return Err(format!(
+            "revoking a new grant failed ({})",
+            api_reason(parsed.as_ref(), status)
+         ));
+      }
+   }
+   Ok(())
+}
+
+async fn discordsays_post(
+   url: String,
+   headers: Vec<(String, String)>,
+   body: String,
+) -> Result<(u16, Option<Value>), String> {
+   let request = HttpRequest {
+      method: HttpMethod::Post,
+      url,
+      headers,
+      body: Some(body.into_bytes()),
+   };
+   let response = fetch_with_redirects(request, Vec::new())
+      .await
+      .map_err(|error| format!("{error:?}"))?;
+   let text = String::from_utf8_lossy(&response.body);
+   Ok((response.status, Value::parse(&text)))
+}
+
+/// Discord Says OAuth bypass for ACHIEVEMENT_IN_ACTIVITY quests. Follows Orion's flow:
+/// authorize the quest's app through the signed-in session, take a proxy ticket, exchange the
+/// code on the app's discordsays host, report the target progress, and revoke only any grant
+/// this flow created. No tokens, codes, tickets or grant ids are logged or stored.
+async fn achievement_bypass(
+   app_id: &str,
+   quest_id: &str,
+   target: f64,
+   name: &str,
+) -> Result<(), String> {
+   let Some(account) = current_user() else {
+      return Err("Discord account identity is unavailable".to_owned());
+   };
+   let before = oauth_grants_for(app_id).await.map_err(|error| {
+      format!("could not snapshot existing OAuth grants ({error}); stopped before authorizing")
+   })?;
+   if current_user() != Some(account) {
+      return Err("account changed before authorizing; stopped".to_owned());
+   }
+   let flow = achievement_flow(app_id, quest_id, target).await;
+   let cleanup = cleanup_oauth_grants(app_id, &before, account).await;
+   if let Err(error) = cleanup {
+      warn_once(
+         format!("cleanup:{quest_id}"),
+         &format!("auto: OAuth grant cleanup for '{name}' failed: {error}"),
+      );
+   }
+   flow
+}
+
+async fn achievement_flow(app_id: &str, quest_id: &str, target: f64) -> Result<(), String> {
+   let scope = url_encode("identify applications.commands applications.entitlements");
+   let authorize_path =
+      format!("/oauth2/authorize?response_type=code&client_id={app_id}&scope={scope}");
+   let authorize_body = r#"{"permissions":"0","authorize":true,"integration_type":1,"location_context":{"guild_id":"10000","channel_id":"10000","channel_type":10000}}"#.to_owned();
+   let (status, parsed) = discord_json(WriteMethod::Post, authorize_path, Some(authorize_body)).await?;
+   if !(200..300).contains(&status) {
+      return Err(format!(
+         "OAuth authorize failed ({})",
+         api_reason(parsed.as_ref(), status)
+      ));
+   }
+   let location = parsed
+      .as_ref()
+      .and_then(|root| first_text(root, &[&["location"]]))
+      .ok_or_else(|| "OAuth authorize returned no location".to_owned())?;
+   let code = authorization_code(&location)
+      .ok_or_else(|| "OAuth authorize returned no code".to_owned())?;
+
+   let (status, parsed) = discord_json(
+      WriteMethod::Post,
+      format!("/applications/{app_id}/proxy-tickets"),
+      Some("{}".to_owned()),
+   )
+   .await?;
+   if !(200..300).contains(&status) {
+      if parsed
+         .as_ref()
+         .and_then(|root| first_number(root, &[&["code"]]))
+         .is_some_and(|code| (code - 50_165.0).abs() < 0.5)
+      {
+         return Err("activity is age-gated or delisted (50165)".to_owned());
+      }
+      return Err(format!(
+         "proxy ticket failed ({})",
+         api_reason(parsed.as_ref(), status)
+      ));
+   }
+   let ticket = parsed
+      .as_ref()
+      .and_then(|root| first_text(root, &[&["ticket"]]))
+      .ok_or_else(|| "no proxy ticket in response".to_owned())?;
+   let referrer = format!(
+      "https://{app_id}.discordsays.com/?instance_id=example-cl-instance&platform=desktop&discord_proxy_ticket={}",
+      url_encode(&ticket)
+   );
+
+   let auth_url = format!("https://{app_id}.discordsays.com/.proxy/acf/authorize");
+   let auth_headers = vec![
+      ("Content-Type".to_owned(), "application/json".to_owned()),
+      ("X-Discord-Quest-ID".to_owned(), quest_id.to_owned()),
+      ("Referer".to_owned(), referrer.clone()),
+   ];
+   let auth_body = format!("{{\"code\":{}}}", json_string(&code));
+   let (status, parsed) = discordsays_post(auth_url, auth_headers, auth_body).await?;
+   if !(200..300).contains(&status) {
+      return Err(format!(
+         "Discord Says authorize failed ({})",
+         api_reason(parsed.as_ref(), status)
+      ));
+   }
+   let token = parsed
+      .as_ref()
+      .and_then(|root| first_text(root, &[&["token"]]))
+      .ok_or_else(|| "Discord Says returned no token".to_owned())?;
+
+   let progress_url = format!("https://{app_id}.discordsays.com/.proxy/acf/quest/progress");
+   let progress_value = if (target - target.round()).abs() < 1e-9 {
+      format!("{:.0}", target)
+   } else {
+      format!("{target}")
+   };
+   let progress_body = format!(
+      "{{\"progress\":{progress_value},\"quest_id\":{}}}",
+      json_string(quest_id)
+   );
+   let progress_headers = vec![
+      ("Content-Type".to_owned(), "application/json".to_owned()),
+      ("X-Auth-Token".to_owned(), token),
+      ("X-Discord-Quest-ID".to_owned(), quest_id.to_owned()),
+      ("Referer".to_owned(), referrer),
+   ];
+   let (status, parsed) = discordsays_post(progress_url, progress_headers, progress_body).await?;
+   if !(200..300).contains(&status) {
+      return Err(format!(
+         "Discord Says progress failed ({})",
+         api_reason(parsed.as_ref(), status)
+      ));
+   }
+   Ok(())
 }
 
 fn warn_once(key: String, message: &str) {
@@ -1063,6 +1382,31 @@ async fn auto_step() -> u64 {
                wait = wait.min(5_000);
             }
          }
+         AutoTask::Achievement { app_id, target } => {
+            let tried = AUTO.with_borrow(|state| state.achievement_tried.contains(&id));
+            if !tried {
+               AUTO.with_borrow_mut(|state| {
+                  state.achievement_tried.insert(id.clone());
+               });
+               match achievement_bypass(&app_id, &id, target, &name).await {
+                  Ok(()) => {
+                     write(
+                        Level::Info,
+                        &format!(
+                           "auto: '{name}' is done (ACHIEVEMENT_IN_ACTIVITY via Discord Says)"
+                        ),
+                     );
+                     wait = wait.min(9_000);
+                  }
+                  Err(error) => {
+                     warn_once(
+                        format!("achievement:{id}"),
+                        &format!("auto: could not complete '{name}' via Discord Says ({error})"),
+                     );
+                  }
+               }
+            }
+         }
          AutoTask::Unsupported { keys } => {
             info_once(
                format!("skip:{id}"),
@@ -1091,9 +1435,9 @@ struct DiscordQuests;
 
 #[sunbird_sdk::plugin(
    tags: Hook,
-   grants: [discord_read, discord_write],
-   description: "Quest board with optional auto-accept and auto-complete for Orb quests",
-   version: "0.2.0",
+   grants: [discord_read, discord_write, http],
+   description: "Quest board with optional auto-accept and auto-complete (including achievement activities) for Orb quests",
+   version: "0.3.0",
    author: "Plyxen",
 )]
 impl Plugin for DiscordQuests {
@@ -1125,7 +1469,7 @@ impl Plugin for DiscordQuests {
             key:         AUTO_COMPLETE_KEY.to_owned(),
             title:       "Auto-complete Orb quests".to_owned(),
             description: Some(
-               "Sends watch progress and desktop-play heartbeats for accepted Orb quests until they are done. Off by default. This misrepresents activity to Discord and can get your account's Quests restricted."
+               "Completes accepted Orb quests: sends watch progress and desktop-play heartbeats, and completes achievement-in-activity quests through the app's Discord Says backend (temporary OAuth grant, revoked after each quest). Off by default. This misrepresents activity to Discord and can get your account's Quests restricted."
                   .to_owned(),
             ),
             kind:        Kind::Switch(SwitchSpec {

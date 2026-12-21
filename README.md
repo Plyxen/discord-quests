@@ -15,11 +15,12 @@ The board shows each quest's name, status, task, progress, reward, and deadline.
 The plugin's settings page has these switches, all **off** except **Orb quests only**:
 
 - **Auto-accept Orb quests** — accepts active quests that pay Orbs through Discord's `POST /quests/{id}/enroll` request (with the quest's `traffic_metadata_sealed`).
-- **Auto-complete Orb quests** — for accepted Orb quests, sends `POST /quests/{id}/video-progress` for `WATCH_VIDEO` / `WATCH_VIDEO_ON_MOBILE` tasks (about one step every 9 seconds until the target), and `POST /quests/{id}/heartbeat` for `PLAY_ON_DESKTOP` tasks every 55 seconds until the target.
+- **Auto-complete Orb quests** — for accepted Orb quests: sends `POST /quests/{id}/video-progress` for `WATCH_VIDEO` / `WATCH_VIDEO_ON_MOBILE` tasks (about one step every 9 seconds until the target); sends `POST /quests/{id}/heartbeat` for `PLAY_ON_DESKTOP` tasks every 55 seconds until the target; and completes `ACHIEVEMENT_IN_ACTIVITY` tasks through the activity's own Discord Says backend.
+- **Achievement activities** — Discord validates these on the app's backend, not the client, so the plugin follows Orion's OAuth flow: takes a snapshot of the app's existing OAuth grants (`GET /oauth2/tokens`), authorizes the app through the signed-in session (`POST /oauth2/authorize` with `authorize: true`), gets a proxy ticket (`POST /applications/{appId}/proxy-tickets`), exchanges the code at `https://{appId}.discordsays.com/.proxy/acf/authorize`, reports the target to `/.proxy/acf/quest/progress` with the quest id in `X-Discord-Quest-ID` and the body, and revokes only any OAuth grant the flow created. Existing grants are never touched; tokens, codes, proxy tickets and grant ids are never logged or stored. Activities Discord blocks as age-gated or delisted (HTTP 403 code 50165) are skipped and logged once. The flow refuses redirects and only contacts the HTTPS host `{appId}.discordsays.com`.
 - **Auto-claim rewards** — claims completed Orb quests with `POST /quests/{id}/claim-reward`. Discord may require a captcha; when it refuses, the plugin logs it and leaves the reward for you to claim in Discord.
 - **Orb quests only** — on by default, so only quests that pay Orbs are touched. Turn it off to let the switches work on every quest.
 
-Not supported: `PLAY_ON_XBOX` and `PLAY_ON_PLAYSTATION` tasks (nothing to send from this client), and `ACHIEVEMENT_IN_ACTIVITY` (Discord validates those on the activity backend and rejects the client heartbeat; Orion uses an OAuth + `discordsays.com` progress bypass for that, which this plugin does not do). Those quests can still be accepted if **Auto-accept** is on, but this plugin will skip completing them and log that once.
+Not supported: `PLAY_ON_XBOX` and `PLAY_ON_PLAYSTATION` tasks (nothing to send from this client), and any other task type. Those quests can still be accepted if **Auto-accept** is on, but this plugin skips completing them and logs that once.
 
 **Account risk:** this automates quests and spoofs progress. Orion's README notes Discord has been enforcing against quest automation since April 2026 (system notices, 14-day quest restrictions, quests locked, account-standing strikes). Use the switches at your own risk.
 
@@ -30,11 +31,11 @@ Not supported: `PLAY_ON_XBOX` and `PLAY_ON_PLAYSTATION` tasks (nothing to send f
 3. Enable **Discord Quests** if it is not enabled already.
 4. Run `/quests` in any channel, or click **Open quest board** on the plugin's settings page. The result opens in a plugin page, not as a public message.
 
-The plugin declares `discord-read` and `discord-write`. The write grant is only used by the auto switches above; with the switches off the plugin only reads `/quests/@me` and accepts no writes. Sunbird shows the grants on the plugin's page.
+The plugin declares `discord-read`, `discord-write` and `http`. The write grant is only used by the auto switches above; `http` is used only for the achievement flow's two `{appId}.discordsays.com` POSTs. With the switches off the plugin only reads `/quests/@me` and makes no writes or web requests. Sunbird shows the grants on the plugin's page.
 
 ## Privacy and permissions
 
-With the switches off, the plugin makes one read request when you run `/quests` or press **Refresh**, and stores no copy of the response. With an auto switch on, the background loop reads `/quests/@me` about once a minute when idle and more often while a watch task or heartbeat is due, and sends only the enroll, video-progress, heartbeat, or claim-reward requests the switches ask for. It needs no HTTP, gateway, message, native-code, or OAuth grant; it logs action counts and statuses, not tokens, and never logs request headers.
+With the switches off, the plugin makes one read request when you run `/quests` or press **Refresh**, and stores no copy of the response. With an auto switch on, the background loop reads `/quests/@me` about once a minute when idle (more often while a watch task or heartbeat is due) and sends only the enroll, video-progress, heartbeat, claim-reward or achievement requests the switches ask for. For an `ACHIEVEMENT_IN_ACTIVITY` quest it temporarily authorizes the quest's app through Discord's own OAuth flow, revokes only the grant it created in the same run, and makes the two `{appId}.discordsays.com` POSTs with a refused-redirect fetch. It needs no gateway, message or native-code grant; it logs action counts and statuses, never tokens, codes, proxy tickets, grant ids or request headers.
 
 ## Project layout
 
@@ -87,8 +88,10 @@ Use the native host triple for your machine (`x86_64-unknown-linux-gnu` on x86-6
 ## Verification
 
 - Ten host unit tests cover timestamp parsing, deadline and duration formatting, task labels and progress, status classification, view filtering and ordering, and summary text.
-- `0.2.0` was built with `plugin-pack`, loaded on Windows desktop Sunbird prerelease `2026.12.20.2217-e9079b6-pre.2` as enabled and supported with no error, and reports `discord-read` and `discord-write`.
+- `0.3.0` was built with `plugin-pack`, loaded on Windows desktop Sunbird prerelease `2026.12.21.0103-603308f-pre.1` as enabled and supported with no error, and reports `discord-read`, `discord-write` and `http`.
 - Live checks with the switches on a real account: `POST /quests/{id}/enroll` returned 200 and set `enrolled_at`; `POST /quests/{id}/video-progress` with timestamp steps advanced `progress.WATCH_VIDEO` (7.6 -> 7, then 14 -> completed); `POST /quests/{id}/heartbeat` with `{application_id, terminal:false}` returned 200 and moved `progress.PLAY_ON_DESKTOP` by the elapsed seconds (536 -> 540 over 4 seconds). `POST /quests/{id}/claim-reward` with `{platform:0, location:11, is_targeted:false, metadata_sealed:null, traffic_metadata_sealed}` returned 403 code 10008 in that check, so auto-claim logs the refusal and leaves the reward for manual claiming.
+- Achievement flow live check on two active Orb quests (`Werwulf`, app 1550095387505860719, and `Dune: Part Three`, app 1576901211469119488): both completed via Discord Says (`progress` 5/5 recorded by Discord, status done) and both were claimed afterwards. `GET /oauth2/tokens` showed zero grants for either app after the run, so only the temporary grant was created and it was revoked. The bypass code follows Orion's verified request contract, including `X-Discord-Quest-ID` and `quest_id` in the progress body; the initial build that sent an empty `X-Auth-Token` header failed in WinHTTP on Windows (os error 12150), so the authorize POST omits that empty header.
+- Discord currently reports HTTP 400 or `Unknown Message` (code 10008) for the API claim request even on completed quests, so auto-claim is kept off by default and the plugin logs the refusal and leaves the reward for manual claiming.
 - The automation switches are off by default; a live loop with only Orb quests enabled was left running with no Orb quests active at the time.
 
 ## Data handling notes
@@ -106,7 +109,7 @@ The parser is defensive: missing optional fields fall back to readable placehold
 
 This is not affiliated with Discord or Sunbird. Sunbird's plugin API is still moving with Phoenix early-access builds, so a Sunbird update can require rebuilding against a newer SDK revision. The plugin keeps the public API surface intentionally small.
 
-With the auto switches on, the plugin sends Discord's own quest enroll, progress/heartbeat, and claim requests through the signed-in client session. It does not patch Discord's modules, inject game processes, use OAuth or `discordsays.com`, or contact any non-Discord server.
+With the auto switches on, the plugin sends Discord's own quest enroll, progress/heartbeat, claim and OAuth requests through the signed-in client session, and for achievement quests posts the two progress calls to the quest app's own `discordsays.com` backend. It does not patch Discord's modules, inject game processes, or contact any other server.
 
 ## License
 
