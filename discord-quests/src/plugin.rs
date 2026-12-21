@@ -662,6 +662,8 @@ struct AutoState {
    last_beat:         HashMap<String, u64>,
    claim_tried:       HashSet<String>,
    achievement_tried: HashSet<String>,
+   stream_blocked:    HashSet<String>,
+   stream_key:        Option<String>,
    logged:            HashSet<String>,
    was_on:            Option<bool>,
 }
@@ -715,6 +717,14 @@ fn heartbeat_body(application_id: &str) -> String {
    )
 }
 
+fn stream_heartbeat_body(application_id: &str, stream_key: &str) -> String {
+   format!(
+      "{{\"stream_key\":{},\"application_id\":{},\"terminal\":false}}",
+      json_string(stream_key),
+      json_string(application_id)
+   )
+}
+
 enum AutoTask {
    Video {
       key:     String,
@@ -722,6 +732,11 @@ enum AutoTask {
       current: f64,
    },
    Play {
+      app_id:  String,
+      target:  f64,
+      current: f64,
+   },
+   Stream {
       app_id:  String,
       target:  f64,
       current: f64,
@@ -841,6 +856,23 @@ fn pick_task(config: &Value, status: Option<&Value>) -> AutoTask {
                app_id,
                target,
                current: progress_of(status, "PLAY_ON_DESKTOP"),
+            };
+         }
+         return AutoTask::Unsupported {
+            keys: if keys.is_empty() { "no task".to_owned() } else { keys },
+         };
+      }
+   }
+   if let Some((_, task)) = tasks.iter().find(|(found, _)| found == "STREAM_ON_DESKTOP") {
+      let target = first_number(task, &[&["target"]]).unwrap_or(0.0);
+      if target > 0.0 {
+         if let Some(app_id) = task_app_id(config, task)
+            && app_id.bytes().all(|byte| byte.is_ascii_digit())
+         {
+            return AutoTask::Stream {
+               app_id,
+               target,
+               current: progress_of(status, "STREAM_ON_DESKTOP"),
             };
          }
          return AutoTask::Unsupported {
@@ -1161,6 +1193,66 @@ fn info_once(key: String, message: &str) {
    }
 }
 
+/// Builds a stream key for STREAM_ON_DESKTOP heartbeats in Discord's `type:location:owner`
+/// format. Prefers a DM call (`call:<channelId>:<ownerId>`), with a guild voice/text channel
+/// fallback (`guild:<guildId>:<channelId>:<ownerId>`). The key is kept in memory only.
+async fn resolve_stream_key() -> Result<String, String> {
+   let Some(owner) = current_user() else {
+      return Err("Discord account identity is unavailable".to_owned());
+   };
+   if let Ok(response) = get("/users/@me/channels".to_owned()).await
+      && (200..300).contains(&response.status)
+      && let Some(root) = Value::parse(&response.body)
+   {
+      for channel in root.items() {
+         if let Some(channel_id) = first_id(&channel, &[&["id"]])
+            && channel_id.bytes().all(|byte| byte.is_ascii_digit())
+         {
+            return Ok(format!("call:{channel_id}:{owner}"));
+         }
+      }
+   }
+   if let Ok(response) = get("/users/@me/guilds".to_owned()).await
+      && (200..300).contains(&response.status)
+      && let Some(root) = Value::parse(&response.body)
+   {
+      for guild in root.items() {
+         let Some(guild_id) = first_id(&guild, &[&["id"]]) else {
+            continue;
+         };
+         if !guild_id.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+         }
+         if let Ok(response) = get(format!("/guilds/{guild_id}/channels")).await
+            && (200..300).contains(&response.status)
+            && let Some(channels) = Value::parse(&response.body)
+         {
+            let mut fallback = None;
+            for channel in channels.items() {
+               let Some(channel_id) = first_id(&channel, &[&["id"]]) else {
+                  continue;
+               };
+               if !channel_id.bytes().all(|byte| byte.is_ascii_digit()) {
+                  continue;
+               }
+               let is_voice = channel
+                  .get("type")
+                  .and_then(|kind| kind.number())
+                  .is_some_and(|kind| (kind - 2.0).abs() < 0.5);
+               if is_voice {
+                  return Ok(format!("guild:{guild_id}:{channel_id}:{owner}"));
+               }
+               fallback.get_or_insert(channel_id);
+            }
+            if let Some(channel_id) = fallback {
+               return Ok(format!("guild:{guild_id}:{channel_id}:{owner}"));
+            }
+         }
+      }
+   }
+   Err("no DM or guild channel is available to build a stream key".to_owned())
+}
+
 async fn auto_step() -> u64 {
    let auto_accept = switch_on(AUTO_ACCEPT_KEY, false);
    let auto_complete = switch_on(AUTO_COMPLETE_KEY, false);
@@ -1382,6 +1474,81 @@ async fn auto_step() -> u64 {
                wait = wait.min(5_000);
             }
          }
+         AutoTask::Stream { app_id, target, current } => {
+            let blocked = AUTO.with_borrow(|state| state.stream_blocked.contains(&id));
+            if !blocked {
+               jobs = true;
+               let last = AUTO.with_borrow(|state| state.last_beat.get(&id).copied());
+               let due = last.is_none_or(|at| now_ms.saturating_sub(at) >= HEARTBEAT_GAP_MS);
+               if !due {
+                  let left = last
+                     .map_or(HEARTBEAT_GAP_MS, |at| HEARTBEAT_GAP_MS.saturating_sub(now_ms.saturating_sub(at)))
+                     .max(1_000);
+                  wait = wait.min(left);
+               } else if current < target {
+                  let cached = AUTO.with_borrow(|state| state.stream_key.clone());
+                  let key = match cached {
+                     Some(key) => Ok(key),
+                     None => resolve_stream_key().await,
+                  };
+                  match key {
+                     Err(error) => {
+                        AUTO.with_borrow_mut(|state| {
+                           state.stream_blocked.insert(id.clone());
+                        });
+                        warn_once(
+                           format!("streamkey:{id}"),
+                           &format!("auto: cannot start stream task for '{name}' ({error})"),
+                        );
+                     }
+                     Ok(key) => {
+                        if AUTO.with_borrow(|state| state.stream_key.is_none()) {
+                           AUTO.with_borrow_mut(|state| {
+                              state.stream_key = Some(key.clone());
+                           });
+                        }
+                        let body = stream_heartbeat_body(&app_id, &key);
+                        AUTO.with_borrow_mut(|state| {
+                           state.last_beat.insert(id.clone(), now_ms);
+                        });
+                        match post_json(format!("/quests/{id}/heartbeat"), body).await {
+                           Ok((status, parsed)) if (200..300).contains(&status) => {
+                              if response_completed(parsed.as_ref()) {
+                                 write(
+                                    Level::Info,
+                                    &format!("auto: '{name}' is done (STREAM_ON_DESKTOP)"),
+                                 );
+                              }
+                           }
+                           Ok((status, parsed)) => {
+                              let reason = error_text(parsed.as_ref()).unwrap_or_else(|| format!("HTTP {status}"));
+                              if (400..500).contains(&status) && status != 408 && status != 429 {
+                                 AUTO.with_borrow_mut(|state| {
+                                    state.stream_blocked.insert(id.clone());
+                                 });
+                              }
+                              warn_once(
+                                 format!("stream:{id}:{status}"),
+                                 &format!(
+                                    "auto: stream heartbeat for '{name}' failed ({reason}); Discord needs a real Go Live stream with a viewer"
+                                 ),
+                              );
+                           }
+                           Err(error) => {
+                              warn_once(
+                                 format!("stream:{id}:net"),
+                                 &format!("auto: stream heartbeat for '{name}' failed: {error}"),
+                              );
+                           }
+                        }
+                        wait = wait.min(HEARTBEAT_GAP_MS);
+                     }
+                  }
+               } else {
+                  wait = wait.min(5_000);
+               }
+            }
+         }
          AutoTask::Achievement { app_id, target } => {
             let tried = AUTO.with_borrow(|state| state.achievement_tried.contains(&id));
             if !tried {
@@ -1436,8 +1603,8 @@ struct DiscordQuests;
 #[sunbird_sdk::plugin(
    tags: Hook,
    grants: [discord_read, discord_write, http],
-   description: "Quest board with optional auto-accept and auto-complete (including achievement activities) for Orb quests",
-   version: "0.3.0",
+   description: "Quest board with optional auto-accept and auto-complete (including stream and achievement activities) for Orb quests",
+   version: "0.4.0",
    author: "Plyxen",
 )]
 impl Plugin for DiscordQuests {
@@ -1469,7 +1636,7 @@ impl Plugin for DiscordQuests {
             key:         AUTO_COMPLETE_KEY.to_owned(),
             title:       "Auto-complete Orb quests".to_owned(),
             description: Some(
-               "Completes accepted Orb quests: sends watch progress and desktop-play heartbeats, and completes achievement-in-activity quests through the app's Discord Says backend (temporary OAuth grant, revoked after each quest). Off by default. This misrepresents activity to Discord and can get your account's Quests restricted."
+               "Completes accepted Orb quests: sends watch progress, desktop-play and stream heartbeats, and completes achievement-in-activity quests through the app's Discord Says backend (temporary OAuth grant, revoked after each quest). Off by default. This misrepresents activity to Discord and can get your account's Quests restricted."
                   .to_owned(),
             ),
             kind:        Kind::Switch(SwitchSpec {
