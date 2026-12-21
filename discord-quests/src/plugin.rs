@@ -1,4 +1,10 @@
-use std::cell::RefCell;
+use std::{
+   cell::RefCell,
+   collections::{
+      HashMap,
+      HashSet,
+   },
+};
 
 use exports::sunbird::plugin::ui_handler::Event;
 use sunbird::plugin::{
@@ -15,7 +21,16 @@ use sunbird::plugin::{
       declare_command,
    },
    discord::get,
-   host::now,
+   discord_write::{
+      Write,
+      WriteMethod,
+      send,
+   },
+   host::{
+      defer,
+      now,
+      sleep,
+   },
    json::Value,
    log::{
       Level,
@@ -25,6 +40,7 @@ use sunbird::plugin::{
       self,
       Kind,
       Spec,
+      SwitchSpec,
    },
    types::Place,
    ui::{
@@ -96,6 +112,7 @@ struct Board {
 thread_local! {
    static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
    static BOARD: RefCell<Option<Board>> = const { RefCell::new(None) };
+   static AUTO: RefCell<AutoState> = RefCell::new(AutoState::default());
 }
 
 #[derive(Debug)]
@@ -165,7 +182,7 @@ fn non_empty_number(value: Option<f64>) -> Option<f64> {
    value.filter(|number| number.is_finite() && *number > 0.0)
 }
 
-async fn fetch_quests() -> Result<Vec<Quest>, FetchError> {
+async fn fetch_quest_entries() -> Result<Vec<Value>, FetchError> {
    let response = get(QUEST_PATH.to_owned())
       .await
       .map_err(|_| FetchError::Request)?;
@@ -173,7 +190,11 @@ async fn fetch_quests() -> Result<Vec<Quest>, FetchError> {
       return Err(FetchError::Http(response.status));
    }
    let json = Value::parse(&response.body).ok_or(FetchError::Data)?;
-   let entries = json.get("quests").ok_or(FetchError::Data)?.items();
+   Ok(json.get("quests").ok_or(FetchError::Data)?.items())
+}
+
+async fn fetch_quests() -> Result<Vec<Quest>, FetchError> {
+   let entries = fetch_quest_entries().await?;
    Ok(entries
       .iter()
       .enumerate()
@@ -485,7 +506,7 @@ fn open_board(quests: Vec<Quest>, view: QuestView) -> Result<(), String> {
    root.insert(&scroll, None);
    root.insert(
       &text_node(
-         "Read-only. Progress comes from your normal Discord activity.",
+         "Read-only unless an auto setting is on. Progress comes from your normal Discord activity, or from the auto settings on the plugin's settings page.",
          TextStyle::Muted,
       )?,
       None,
@@ -618,17 +639,466 @@ async fn open_from_entry(view: QuestView) -> Outcome {
    }
 }
 
+
+const AUTO_ACCEPT_KEY: &str = "auto_accept";
+const AUTO_COMPLETE_KEY: &str = "auto_complete";
+const AUTO_CLAIM_KEY: &str = "auto_claim";
+const ORB_ONLY_KEY: &str = "orb_only";
+const VIDEO_GAP_MS: u64 = 9_000;
+const HEARTBEAT_GAP_MS: u64 = 55_000;
+const IDLE_POLL_MS: u64 = 60_000;
+
+/// What the background loop remembers between runs: when a task was last sent,
+/// which rewards were already tried, and which messages it has already logged.
+#[derive(Default)]
+struct AutoState {
+   last_video:  HashMap<String, u64>,
+   last_beat:   HashMap<String, u64>,
+   claim_tried: HashSet<String>,
+   logged:      HashSet<String>,
+   was_on:      Option<bool>,
+}
+
+fn json_string(value: &str) -> String {
+   let mut out = String::with_capacity(value.len() + 2);
+   out.push('"');
+   for ch in value.chars() {
+      match ch {
+         '"' => out.push_str("\\\""),
+         '\\' => out.push_str("\\\\"),
+         '\n' => out.push_str("\\n"),
+         '\r' => out.push_str("\\r"),
+         '\t' => out.push_str("\\t"),
+         c if u32::from(c) < 0x20 => {
+            out.push_str(&format!("\\u{:04x}", u32::from(c)));
+         }
+         c => out.push(c),
+      }
+   }
+   out.push('"');
+   out
+}
+
+fn json_opt(value: Option<&str>) -> String {
+   value.map_or_else(|| "null".to_owned(), json_string)
+}
+
+fn enroll_body(sealed: Option<&str>) -> String {
+   format!(
+      "{{\"location\":11,\"is_targeted\":false,\"metadata_sealed\":null,\"traffic_metadata_sealed\":{}}}",
+      json_opt(sealed)
+   )
+}
+
+fn claim_body(sealed: Option<&str>) -> String {
+   format!(
+      "{{\"platform\":0,\"location\":11,\"is_targeted\":false,\"metadata_sealed\":null,\"traffic_metadata_sealed\":{}}}",
+      json_opt(sealed)
+   )
+}
+
+fn video_body(timestamp: f64) -> String {
+   format!("{{\"timestamp\":{timestamp:.6}}}")
+}
+
+fn heartbeat_body(application_id: &str) -> String {
+   format!(
+      "{{\"application_id\":{},\"terminal\":false}}",
+      json_string(application_id)
+   )
+}
+
+enum AutoTask {
+   Video {
+      key:     String,
+      target:  f64,
+      current: f64,
+   },
+   Play {
+      app_id:  String,
+      target:  f64,
+      current: f64,
+   },
+   Unsupported {
+      keys: String,
+   },
+}
+
+fn switch_on(key: &str, default: bool) -> bool {
+   match settings::get(key) {
+      settings::Value::Switch(value) => value,
+      _ => default,
+   }
+}
+
+async fn post_json(path: String, body: String) -> Result<(u16, Option<Value>), String> {
+   let response = send(Write {
+      method: WriteMethod::Post,
+      path,
+      body: Some(body),
+   })
+   .await
+   .map_err(|error| format!("{error:?}"))?;
+   Ok((response.status, Value::parse(&response.body)))
+}
+
+fn error_text(parsed: Option<&Value>) -> Option<String> {
+   parsed.and_then(|root| first_text(root, &[&["message"]])).map(|line| {
+      let line = clean_label(&line, "error");
+      if line.chars().count() > 90 {
+         line.chars().take(90).collect()
+      } else {
+         line
+      }
+   })
+}
+
+fn response_completed(parsed: Option<&Value>) -> bool {
+   parsed.is_some_and(|root| {
+      let nested = first_value(root, &[&["user_status"], &["userStatus"]]);
+      let status = nested.as_ref().unwrap_or(root);
+      first_text(status, &[&["completed_at"], &["completedAt"]]).is_some()
+   })
+}
+
+fn progress_of(status: Option<&Value>, key: &str) -> f64 {
+   status
+      .and_then(|status| status.get("progress"))
+      .and_then(|progress| progress.get(key))
+      .and_then(|value| value.get("value"))
+      .and_then(|value| value.number())
+      .filter(|value| value.is_finite())
+      .unwrap_or(0.0)
+      .max(0.0)
+}
+
+fn raw_tasks(config: &Value) -> Vec<(String, Value)> {
+   for key in ["task_config_v2", "taskConfigV2", "task_config", "taskConfig"] {
+      if let Some(tasks) = field(config, &[key, "tasks"]) {
+         let found = tasks.entries();
+         if !found.is_empty() {
+            return found;
+         }
+      }
+   }
+   Vec::new()
+}
+
+fn play_app_id(config: &Value, task: &Value) -> Option<String> {
+   let from_task = task
+      .get("applications")
+      .and_then(|apps| apps.items().into_iter().next())
+      .and_then(|app| first_text(&app, &[&["id"], &["application_id"]]));
+   from_task.or_else(|| config.get("application").and_then(|app| first_text(&app, &[&["id"]])))
+}
+
+fn pick_task(config: &Value, status: Option<&Value>) -> AutoTask {
+   let tasks = raw_tasks(config);
+   let keys = tasks
+      .iter()
+      .map(|(key, _)| key.as_str())
+      .collect::<Vec<_>>()
+      .join("+");
+   for key in ["WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE"] {
+      if let Some((_, task)) = tasks.iter().find(|(found, _)| found == key) {
+         let target = first_number(task, &[&["target"]]).unwrap_or(0.0);
+         if target > 0.0 {
+            return AutoTask::Video {
+               key: key.to_owned(),
+               target,
+               current: progress_of(status, key),
+            };
+         }
+      }
+   }
+   if let Some((_, task)) = tasks.iter().find(|(found, _)| found == "PLAY_ON_DESKTOP")
+      && let Some(app_id) = play_app_id(config, task)
+   {
+      let target = first_number(task, &[&["target"]]).unwrap_or(0.0);
+      if target > 0.0 {
+         return AutoTask::Play {
+            app_id,
+            target,
+            current: progress_of(status, "PLAY_ON_DESKTOP"),
+         };
+      }
+   }
+   AutoTask::Unsupported {
+      keys: if keys.is_empty() { "no task".to_owned() } else { keys },
+   }
+}
+
+fn warn_once(key: String, message: &str) {
+   let fresh = AUTO.with_borrow_mut(|state| state.logged.insert(key));
+   if fresh {
+      write(Level::Warn, message);
+   }
+}
+
+fn info_once(key: String, message: &str) {
+   let fresh = AUTO.with_borrow_mut(|state| state.logged.insert(key));
+   if fresh {
+      write(Level::Info, message);
+   }
+}
+
+async fn auto_step() -> u64 {
+   let auto_accept = switch_on(AUTO_ACCEPT_KEY, false);
+   let auto_complete = switch_on(AUTO_COMPLETE_KEY, false);
+   let auto_claim = switch_on(AUTO_CLAIM_KEY, false);
+   let orb_only = switch_on(ORB_ONLY_KEY, true);
+   let on = auto_accept || auto_complete || auto_claim;
+   let changed = AUTO.with_borrow_mut(|state| {
+      if state.was_on == Some(on) {
+         None
+      } else {
+         state.was_on = Some(on);
+         Some(on)
+      }
+   });
+   if let Some(on) = changed {
+      if on {
+         write(
+            Level::Info,
+            &format!(
+               "auto: on (accept={auto_accept}, complete={auto_complete}, claim={auto_claim}, orb_only={orb_only})"
+            ),
+         );
+      } else {
+         write(Level::Info, "auto: off");
+      }
+   }
+   if !on {
+      return 15_000;
+   }
+   let entries = match fetch_quest_entries().await {
+      Ok(entries) => entries,
+      Err(error) => {
+         warn_once(
+            "fetch".to_owned(),
+            &format!("auto: could not read quests ({error:?})"),
+         );
+         return 30_000;
+      },
+   };
+   let now_ms = now();
+   let mut wait = IDLE_POLL_MS;
+   let mut jobs = false;
+   for entry in &entries {
+      let Some(id) = first_text(entry, &[&["id"]]) else {
+         continue;
+      };
+      if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+         continue;
+      }
+      let Some(config) = entry.get("config") else {
+         continue;
+      };
+      let orb_total = parse_rewards(&config).1;
+      if orb_only && orb_total == 0 {
+         continue;
+      }
+      let status = first_value(entry, &[&["user_status"], &["userStatus"]]);
+      let enrolled = status.as_ref().is_some_and(|status| {
+         first_text(status, &[&["enrolled_at"], &["enrolledAt"]]).is_some()
+            || status
+               .get("progress")
+               .is_some_and(|progress| !progress.entries().is_empty())
+      });
+      let completed = status
+         .as_ref()
+         .and_then(|status| first_text(status, &[&["completed_at"], &["completedAt"]]))
+         .is_some();
+      let claimed = status
+         .as_ref()
+         .and_then(|status| first_text(status, &[&["claimed_at"], &["claimedAt"]]))
+         .is_some();
+      let expires_ms = first_text(&config, &[&["expires_at"], &["expiresAt"]])
+         .and_then(|raw| parse_timestamp_ms(&raw));
+      let expired = expires_ms
+         .is_some_and(|ms| ms <= i64::try_from(now_ms).unwrap_or(i64::MAX));
+      let sealed = first_text(entry, &[&["traffic_metadata_sealed"], &["trafficMetadataSealed"]]);
+      let raw_name = first_text(&config, &[
+         &["messages", "quest_name"],
+         &["messages", "questName"],
+         &["messages", "game_title"],
+         &["messages", "gameTitle"],
+         &["messages", "name"],
+      ]);
+      let name = clean_label(raw_name.as_deref().unwrap_or("quest"), "quest");
+      if auto_claim && completed && !claimed {
+         let already = AUTO.with_borrow(|state| state.claim_tried.contains(&id));
+         if !already {
+            AUTO.with_borrow_mut(|state| {
+               state.claim_tried.insert(id.clone());
+            });
+            let body = claim_body(sealed.as_deref());
+            match post_json(format!("/quests/{id}/claim-reward"), body).await {
+               Ok((status, _parsed)) if (200..300).contains(&status) => {
+                  write(Level::Info, &format!("auto: claimed the reward for '{name}'"));
+               }
+               Ok((status, parsed)) => {
+                  let reason = error_text(parsed.as_ref()).unwrap_or_else(|| format!("HTTP {status}"));
+                  write(
+                     Level::Warn,
+                     &format!("auto: could not claim '{name}' ({reason}); claim it by hand in Discord"),
+                  );
+               }
+               Err(error) => {
+                  write(Level::Warn, &format!("auto: claim for '{name}' failed: {error}"));
+               }
+            }
+            wait = wait.min(9_000);
+         }
+      }
+      if expired || completed {
+         continue;
+      }
+      if auto_accept && !enrolled {
+         let body = enroll_body(sealed.as_deref());
+         match post_json(format!("/quests/{id}/enroll"), body).await {
+            Ok((status, _parsed)) if (200..300).contains(&status) => {
+               write(Level::Info, &format!("auto: accepted '{name}'"));
+            }
+            Ok((status, parsed)) => {
+               let reason = error_text(parsed.as_ref()).unwrap_or_else(|| format!("HTTP {status}"));
+               warn_once(
+                  format!("accept:{id}"),
+                  &format!("auto: could not accept '{name}' ({reason})"),
+               );
+            }
+            Err(error) => {
+               warn_once(
+                  format!("accept:{id}"),
+                  &format!("auto: accept for '{name}' failed: {error}"),
+               );
+            }
+         }
+         wait = wait.min(9_000);
+         continue;
+      }
+      if !enrolled {
+         continue;
+      }
+      if !auto_complete {
+         continue;
+      }
+      match pick_task(&config, status.as_ref()) {
+         AutoTask::Video { key, target, current } => {
+            jobs = true;
+            let last = AUTO.with_borrow(|state| state.last_video.get(&id).copied());
+            let due = last.is_none_or(|at| now_ms.saturating_sub(at) >= VIDEO_GAP_MS);
+            if !due {
+               let left = last
+                  .map_or(VIDEO_GAP_MS, |at| VIDEO_GAP_MS.saturating_sub(now_ms.saturating_sub(at)))
+                  .max(1_000);
+               wait = wait.min(left);
+            } else if current < target {
+               let timestamp = (current + 9.0).min(target);
+               let body = video_body(timestamp);
+               AUTO.with_borrow_mut(|state| {
+                  state.last_video.insert(id.clone(), now_ms);
+               });
+               match post_json(format!("/quests/{id}/video-progress"), body).await {
+                  Ok((status, parsed)) if (200..300).contains(&status) => {
+                     if response_completed(parsed.as_ref()) {
+                        write(Level::Info, &format!("auto: '{name}' is done ({key})"));
+                     }
+                  }
+                  Ok((status, parsed)) => {
+                     let reason = error_text(parsed.as_ref()).unwrap_or_else(|| format!("HTTP {status}"));
+                     warn_once(
+                        format!("video:{id}:{status}"),
+                        &format!("auto: video progress for '{name}' failed ({reason})"),
+                     );
+                  }
+                  Err(error) => {
+                     warn_once(
+                        format!("video:{id}:net"),
+                        &format!("auto: video progress for '{name}' failed: {error}"),
+                     );
+                  }
+               }
+               wait = wait.min(VIDEO_GAP_MS);
+            } else {
+               wait = wait.min(5_000);
+            }
+         }
+         AutoTask::Play { app_id, target, current } => {
+            jobs = true;
+            let last = AUTO.with_borrow(|state| state.last_beat.get(&id).copied());
+            let due = last.is_none_or(|at| now_ms.saturating_sub(at) >= HEARTBEAT_GAP_MS);
+            if !due {
+               let left = last
+                  .map_or(HEARTBEAT_GAP_MS, |at| HEARTBEAT_GAP_MS.saturating_sub(now_ms.saturating_sub(at)))
+                  .max(1_000);
+               wait = wait.min(left);
+            } else if current < target {
+               let body = heartbeat_body(&app_id);
+               AUTO.with_borrow_mut(|state| {
+                  state.last_beat.insert(id.clone(), now_ms);
+               });
+               match post_json(format!("/quests/{id}/heartbeat"), body).await {
+                  Ok((status, parsed)) if (200..300).contains(&status) => {
+                     if response_completed(parsed.as_ref()) {
+                        write(Level::Info, &format!("auto: '{name}' is done (PLAY_ON_DESKTOP)"));
+                     }
+                  }
+                  Ok((status, parsed)) => {
+                     let reason = error_text(parsed.as_ref()).unwrap_or_else(|| format!("HTTP {status}"));
+                     warn_once(
+                        format!("heartbeat:{id}:{status}"),
+                        &format!("auto: heartbeat for '{name}' failed ({reason})"),
+                     );
+                  }
+                  Err(error) => {
+                     warn_once(
+                        format!("heartbeat:{id}:net"),
+                        &format!("auto: heartbeat for '{name}' failed: {error}"),
+                     );
+                  }
+               }
+               wait = wait.min(HEARTBEAT_GAP_MS);
+            } else {
+               wait = wait.min(5_000);
+            }
+         }
+         AutoTask::Unsupported { keys } => {
+            info_once(
+               format!("skip:{id}"),
+               &format!("auto: '{name}' has no task this plugin can complete ({keys})"),
+            );
+         }
+      }
+   }
+   if jobs {
+      wait.clamp(1_000, IDLE_POLL_MS)
+   } else {
+      IDLE_POLL_MS
+   }
+}
+
+async fn auto_loop() {
+   loop {
+      let wait = auto_step().await;
+      let ms = u32::try_from(wait.clamp(1_000, IDLE_POLL_MS)).unwrap_or(60_000);
+      sleep(ms).await;
+   }
+}
+
 struct DiscordQuests;
+
 
 #[sunbird_sdk::plugin(
    tags: Hook,
-   grants: [discord_read],
-   description: "Read-only quest board with progress, rewards, and deadlines",
-   version: "0.1.0",
+   grants: [discord_read, discord_write],
+   description: "Quest board with optional auto-accept and auto-complete for Orb quests",
+   version: "0.2.0",
    author: "Plyxen",
 )]
 impl Plugin for DiscordQuests {
    async fn init() -> Result<(), String> {
+      defer(0, 0);
       let command = declare_command(
          Hook::QuestsCommand.into(),
          "quests",
@@ -638,15 +1108,69 @@ impl Plugin for DiscordQuests {
       )
       .map_err(|error| format!("/quests could not be registered: {error:?}"))?;
       COMMAND.set(Some(command));
-      settings::define(&[Spec {
-         key:         "open".to_owned(),
-         title:       "Open quest board".to_owned(),
-         description: Some(
-            "Reads your current quests from Discord and opens the read-only board".to_owned(),
-         ),
-         kind:        Kind::Button(None),
-      }]);
+      settings::define(&[
+         Spec {
+            key:         AUTO_ACCEPT_KEY.to_owned(),
+            title:       "Auto-accept Orb quests".to_owned(),
+            description: Some(
+               "Accepts active Orb quests through Discord's /quests/{id}/enroll request. Off by default. Discord has been restricting accounts for quest automation."
+                  .to_owned(),
+            ),
+            kind:        Kind::Switch(SwitchSpec {
+               default: false,
+               holds:   None,
+            }),
+         },
+         Spec {
+            key:         AUTO_COMPLETE_KEY.to_owned(),
+            title:       "Auto-complete Orb quests".to_owned(),
+            description: Some(
+               "Sends watch progress and desktop-play heartbeats for accepted Orb quests until they are done. Off by default. This misrepresents activity to Discord and can get your account's Quests restricted."
+                  .to_owned(),
+            ),
+            kind:        Kind::Switch(SwitchSpec {
+               default: false,
+               holds:   None,
+            }),
+         },
+         Spec {
+            key:         AUTO_CLAIM_KEY.to_owned(),
+            title:       "Auto-claim rewards".to_owned(),
+            description: Some(
+               "Claims completed Orb quests. Discord may ask for a captcha; claim those by hand in Discord."
+                  .to_owned(),
+            ),
+            kind:        Kind::Switch(SwitchSpec {
+               default: false,
+               holds:   None,
+            }),
+         },
+         Spec {
+            key:         ORB_ONLY_KEY.to_owned(),
+            title:       "Orb quests only".to_owned(),
+            description: Some(
+               "Only accept, complete and claim quests that pay Orbs. On by default."
+                  .to_owned(),
+            ),
+            kind:        Kind::Switch(SwitchSpec {
+               default: true,
+               holds:   None,
+            }),
+         },
+         Spec {
+            key:         "open".to_owned(),
+            title:       "Open quest board".to_owned(),
+            description: Some(
+               "Reads your current quests from Discord and opens the quest board".to_owned(),
+            ),
+            kind:        Kind::Button(None),
+         },
+      ]);
       Ok(())
+   }
+
+   async fn deferred(_tag: Hook, _id: u64) {
+      auto_loop().await;
    }
 
    async fn invoked(

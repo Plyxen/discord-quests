@@ -1,6 +1,6 @@
 [package]
 name = "discord-quests"
-description = "A read-only quest board for Sunbird"
+description = "Quest board for Sunbird, with optional auto-accept and auto-complete for Orb quests"
 edition.workspace = true
 license.workspace = true
 version.workspace = true

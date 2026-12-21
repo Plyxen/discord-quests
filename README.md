@@ -1,6 +1,6 @@
 # Discord Quests for Sunbird
 
-A native Rust plugin for [Sunbird](https://github.com/sunbird-tools/sunbird), Discord Phoenix's client mod platform. It adds a read-only quest board inside Discord:
+A native Rust plugin for [Sunbird](https://github.com/sunbird-tools/sunbird), Discord Phoenix's client mod platform. It adds a quest board inside Discord, with optional automation for Orb quests (all off by default):
 
 ```text
 /quests
@@ -10,27 +10,18 @@ A native Rust plugin for [Sunbird](https://github.com/sunbird-tools/sunbird), Di
 
 The board shows each quest's name, status, task, progress, reward, and deadline. Use the **Active**, **Ready**, **Orbs**, and **All** buttons to change the view, or **Refresh** to read Discord again. It is a compiled WebAssembly component, not a JavaScript userscript.
 
-## What this is, and what it is not
+## Automation (off by default)
 
-The request started from a Discord quest completer. That project's core spoofs running games and streams, manufactures watch and voice progress, and in some cases authorizes as the user to post forged achievement progress. Those actions misrepresent activity to Discord, can trigger quest restrictions or account-standing action, and are not included here.
+The plugin's settings page has these switches, all **off** except **Orb quests only**:
 
-I did not port, vendor, or adapt the supplied Rust translation of Orion. This is a separate, smaller plugin that only reads the account's quest data.
+- **Auto-accept Orb quests** — accepts active quests that pay Orbs through Discord's `POST /quests/{id}/enroll` request (with the quest's `traffic_metadata_sealed`).
+- **Auto-complete Orb quests** — for accepted Orb quests, sends `POST /quests/{id}/video-progress` for `WATCH_VIDEO` / `WATCH_VIDEO_ON_MOBILE` tasks (about one step every 9 seconds until the target), and `POST /quests/{id}/heartbeat` for `PLAY_ON_DESKTOP` tasks every 55 seconds until the target.
+- **Auto-claim rewards** — claims completed Orb quests with `POST /quests/{id}/claim-reward`. Discord may require a captcha; when it refuses, the plugin logs it and leaves the reward for you to claim in Discord.
+- **Orb quests only** — on by default, so only quests that pay Orbs are touched. Turn it off to let the switches work on every quest.
 
-**Included**
+Not supported: `PLAY_ON_XBOX` and `PLAY_ON_PLAYSTATION` tasks (nothing to send from this client), and `ACHIEVEMENT_IN_ACTIVITY` (Discord validates those on the activity backend and rejects the client heartbeat; Orion uses an OAuth + `discordsays.com` progress bypass for that, which this plugin does not do). Those quests can still be accepted if **Auto-accept** is on, but this plugin will skip completing them and log that once.
 
-- `/quests` with optional `view` choice: `Active`, `Ready`, `Orbs`, or `All`.
-- A scrollable native Sunbird page with per-quest status, task progress, progress bar where available, reward text, and a relative deadline.
-- Manual refresh and view filters. Data comes from `GET /quests/@me` through Phoenix's own signed-in session.
-- An **Open quest board** button on the plugin's Sunbird settings page as an alternative to the command.
-
-**Deliberately not included**
-
-- No game, stream, voice, video, or achievement spoofing or heartbeats.
-- No enrollment, claiming, OAuth authorization, or reward automation.
-- No write requests to Discord, no external servers, no telemetry, and no stored copy of quest data.
-- No background loop and no patching of Discord's modules.
-
-Only the `discord_read` grant is declared. That means the plugin can read through the client's session; it does not request permission to change Discord state.
+**Account risk:** this automates quests and spoofs progress. Orion's README notes Discord has been enforcing against quest automation since April 2026 (system notices, 14-day quest restrictions, quests locked, account-standing strikes). Use the switches at your own risk.
 
 ## Install
 
@@ -39,13 +30,11 @@ Only the `discord_read` grant is declared. That means the plugin can read throug
 3. Enable **Discord Quests** if it is not enabled already.
 4. Run `/quests` in any channel, or click **Open quest board** on the plugin's settings page. The result opens in a plugin page, not as a public message.
 
-Built against `sunbird-sdk` 0.8.5 from revision `220e94fc747a22fed05198b339833e2dec00d930`. The packaged component was loaded and exercised on Windows desktop with the locally installed Sunbird prerelease build `2026.12.18.1602-94d53a138-pre.1797609764`. Phones and other desktop platforms have not been exercised here.
+The plugin declares `discord-read` and `discord-write`. The write grant is only used by the auto switches above; with the switches off the plugin only reads `/quests/@me` and accepts no writes. Sunbird shows the grants on the plugin's page.
 
 ## Privacy and permissions
 
-Discord Quests makes one read request when you run `/quests` or press **Refresh**. The response stays in memory so the board can redraw when you switch filters. It is not written to plugin storage, logged, or sent anywhere else. Error logs contain only a failure category and HTTP status.
-
-Sunbird shows the requested grant on the plugin's page. The plugin declares `discord_read` only. It has no HTTP, Discord write, gateway rewrite, message sending, or native-code grant.
+With the switches off, the plugin makes one read request when you run `/quests` or press **Refresh**, and stores no copy of the response. With an auto switch on, the background loop reads `/quests/@me` about once a minute when idle and more often while a watch task or heartbeat is due, and sends only the enroll, video-progress, heartbeat, or claim-reward requests the switches ask for. It needs no HTTP, gateway, message, native-code, or OAuth grant; it logs action counts and statuses, not tokens, and never logs request headers.
 
 ## Project layout
 
@@ -58,11 +47,11 @@ discord-quests/
 │   └── src/
 │       ├── lib.rs                exposes the model to host tests
 │       ├── model.rs              pure quest, time, sorting, and formatting logic
-│       └── plugin.rs             Sunbird command, Discord read, and UI
+│       └── plugin.rs             Sunbird command, Discord calls, automation loop, and UI
 └── .github/workflows/build.yml   release build and wasm artifact
 ```
 
-The presentation and filtering logic is ordinary Rust with no host calls, so it runs under host-side unit tests. The command and page layer uses only typed `sunbird-sdk` APIs.
+The presentation, filtering, and formatting logic is ordinary Rust with no host calls, so it runs under host-side unit tests. The command, page, and automation layer uses only typed `sunbird-sdk` APIs (`discord::get`, `discord_write::send`, `host::defer/sleep`, `settings`).
 
 ## Build from source
 
@@ -85,7 +74,7 @@ try {
 }
 ```
 
-That writes `dist/discord-quests.wasm`. Run the packager from the Sunbird checkout: the plugin repository's Cargo config selects the WebAssembly target for its own builds. `plugin-pack` shrinks the module with `wasm-opt`, wraps it as a WebAssembly component, checks its imports against the declared grant, and preserves the plugin manifest.
+That writes `dist/discord-quests.wasm`. Run the packager from the Sunbird checkout: the plugin repository's Cargo config selects the WebAssembly target for its own builds. `plugin-pack` shrinks the module with `wasm-opt`, wraps it as a WebAssembly component, checks its imports against the declared grants, and preserves the plugin manifest.
 
 For the host-side logic tests, run from the directory that contains the clone so the plugin's WebAssembly Cargo config does not apply:
 
@@ -98,11 +87,9 @@ Use the native host triple for your machine (`x86_64-unknown-linux-gnu` on x86-6
 ## Verification
 
 - Ten host unit tests cover timestamp parsing, deadline and duration formatting, task labels and progress, status classification, view filtering and ordering, and summary text.
-- `plugin-pack` built the component cleanly and reported manifest version `0.1.0` by author `Plyxen`.
-- The locally installed Sunbird loaded it as enabled and supported with an empty error field, and reported only the `discord-read` permission.
-- Sunbird listed `/quests` as registered by `discord-quests`.
-- Triggering the board through the plugin's settings button made the real read request and rendered the returned quests. Aggregate checks confirmed that names, tasks, rewards, deadlines, progress values, and Orb quantities were populated. The temporary diagnostic counters used for that check were removed from the release build.
-- The filter and Refresh controls share the tested rendering path, but were not clicked through on the live desktop session.
+- `0.2.0` was built with `plugin-pack`, loaded on Windows desktop Sunbird prerelease `2026.12.20.2217-e9079b6-pre.2` as enabled and supported with no error, and reports `discord-read` and `discord-write`.
+- Live checks with the switches on a real account: `POST /quests/{id}/enroll` returned 200 and set `enrolled_at`; `POST /quests/{id}/video-progress` with timestamp steps advanced `progress.WATCH_VIDEO` (7.6 -> 7, then 14 -> completed); `POST /quests/{id}/heartbeat` with `{application_id, terminal:false}` returned 200 and moved `progress.PLAY_ON_DESKTOP` by the elapsed seconds (536 -> 540 over 4 seconds). `POST /quests/{id}/claim-reward` with `{platform:0, location:11, is_targeted:false, metadata_sealed:null, traffic_metadata_sealed}` returned 403 code 10008 in that check, so auto-claim logs the refusal and leaves the reward for manual claiming.
+- The automation switches are off by default; a live loop with only Orb quests enabled was left running with no Orb quests active at the time.
 
 ## Data handling notes
 
@@ -119,7 +106,7 @@ The parser is defensive: missing optional fields fall back to readable placehold
 
 This is not affiliated with Discord or Sunbird. Sunbird's plugin API is still moving with Phoenix early-access builds, so a Sunbird update can require rebuilding against a newer SDK revision. The plugin keeps the public API surface intentionally small.
 
-It does not complete quests, accept quests for you, or claim rewards. Progress only moves when you meet the quest's requirements through Discord's normal client.
+With the auto switches on, the plugin sends Discord's own quest enroll, progress/heartbeat, and claim requests through the signed-in client session. It does not patch Discord's modules, inject game processes, use OAuth or `discordsays.com`, or contact any non-Discord server.
 
 ## License
 
