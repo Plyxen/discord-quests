@@ -1613,7 +1613,7 @@ impl Plugin for DiscordQuests {
       let command = declare_command(
          Hook::QuestsCommand.into(),
          "quests",
-         "Opens your read-only quest board",
+         "Opens your quest board",
          None,
          &command_shape(),
       )
