@@ -65,34 +65,43 @@ pub struct Reward {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Task {
-   pub key: String,
-   pub target: f64,
+   pub key:     String,
+   pub target:  f64,
    pub current: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Quest {
-   pub id: String,
-   pub name: String,
-   pub rewards: Vec<Reward>,
-   pub orb_total: u64,
-   pub tasks: Vec<Task>,
-   pub expires_at_ms: Option<i64>,
-   pub enrolled: bool,
-   pub completed: bool,
-   pub claimed: bool,
+   pub id:                   String,
+   pub name:                 String,
+   pub rewards:              Vec<Reward>,
+   pub orb_total:            u64,
+   pub tasks:                Vec<Task>,
+   pub expires_at_ms:        Option<i64>,
+   /// When claiming the reward ends, apart from when the activity ends.
+   pub rewards_expire_at_ms: Option<i64>,
+   /// Whether every task is needed (Discord's `and` join), not just one of
+   /// them.
+   pub all_required:         bool,
+   pub enrolled:             bool,
+   pub completed:            bool,
+   pub claimed:              bool,
 }
 
 impl Quest {
    pub fn status(&self, now_ms: u64) -> Status {
+      let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
       if self.claimed {
          Status::Claimed
       } else if self.completed {
-         Status::ReadyToClaim
-      } else if self
-         .expires_at_ms
-         .is_some_and(|ends| ends <= i64::try_from(now_ms).unwrap_or(i64::MAX))
-      {
+         // A finished quest stays claimable after the activity ends, until
+         // its reward deadline.
+         if self.rewards_expire_at_ms.is_some_and(|ends| ends <= now) {
+            Status::Expired
+         } else {
+            Status::ReadyToClaim
+         }
+      } else if self.expires_at_ms.is_some_and(|ends| ends <= now) {
          Status::Expired
       } else if self.enrolled {
          Status::InProgress
@@ -112,10 +121,33 @@ impl Quest {
                .then_with(|| task_priority(&right.key).cmp(&task_priority(&left.key)))
          });
       started.or_else(|| {
-         self.tasks
+         self
+            .tasks
             .iter()
             .min_by_key(|task| task_priority(&task.key))
       })
+   }
+
+   /// The deadline that matters to the quest: the reward's once its tasks are
+   /// done, even after it passed, and the activity's before.
+   pub fn deadline_ms(&self) -> Option<i64> {
+      if self.completed {
+         self.rewards_expire_at_ms.or(self.expires_at_ms)
+      } else {
+         self.expires_at_ms
+      }
+   }
+
+   /// For a quest that needs every task, the ones besides the primary task
+   /// that are not finished yet.
+   pub fn remaining_required(&self) -> Vec<&Task> {
+      let primary = self.primary_task().map(|task| task.key.as_str());
+      self
+         .tasks
+         .iter()
+         .filter(|task| Some(task.key.as_str()) != primary)
+         .filter(|task| task.target <= 0.0 || task.current < task.target)
+         .collect()
    }
 
    pub fn other_task_labels(&self) -> Vec<String> {
@@ -267,7 +299,8 @@ pub fn progress_fraction(task: &Task) -> f32 {
    (task.current / task.target).clamp(0.0, 1.0) as f32
 }
 
-/// A compact span for a deadline countdown: `2d 4h`, `5h 12m`, `45m`, or `under 1m`.
+/// A compact span for a deadline countdown: `2d 4h`, `5h 12m`, `45m`, or `under
+/// 1m`.
 pub fn format_span(ms: u64) -> String {
    let seconds = ms / 1000;
    let days = seconds / 86_400;
@@ -341,6 +374,10 @@ pub fn parse_timestamp_ms(input: &str) -> Option<i64> {
    if date_parts.next().is_some() || !(1..=12).contains(&month) {
       return None;
    }
+   // Bound the year so `days_from_civil`'s multiplications cannot overflow.
+   if !(-9999..=9999).contains(&year) {
+      return None;
+   }
    if day == 0 || day > days_in_month(year, month) {
       return None;
    }
@@ -354,10 +391,7 @@ pub fn parse_timestamp_ms(input: &str) -> Option<i64> {
       let sign = if zone.starts_with('-') { -1_i64 } else { 1 };
       let digits = zone.get(1..)?;
       let (hours, minutes) = if let Some((hours, minutes)) = digits.split_once(':') {
-         (
-            hours.parse::<i64>().ok()?,
-            minutes.parse::<i64>().ok()?,
-         )
+         (hours.parse::<i64>().ok()?, minutes.parse::<i64>().ok()?)
       } else if digits.len() == 4 {
          (
             digits.get(..2)?.parse::<i64>().ok()?,
@@ -390,7 +424,9 @@ pub fn parse_timestamp_ms(input: &str) -> Option<i64> {
    let millis = match fraction {
       None => 0,
       Some(fraction) => {
-         if fraction.is_empty() || fraction.len() > 9 || !fraction.bytes().all(|b| b.is_ascii_digit())
+         if fraction.is_empty()
+            || fraction.len() > 9
+            || !fraction.bytes().all(|b| b.is_ascii_digit())
          {
             return None;
          }
@@ -432,33 +468,41 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
    era * 146_097 + day_of_era - 719_468
 }
 
-pub fn select_quests<'a>(quests: &'a [Quest], view: QuestView, now_ms: u64) -> Vec<&'a Quest> {
+pub fn select_quests(quests: &[Quest], view: QuestView, now_ms: u64) -> Vec<&Quest> {
    let mut selected = quests
       .iter()
-      .filter(|quest| match view {
-         QuestView::Active => quest.status(now_ms).is_open(),
-         QuestView::Ready => quest.status(now_ms) == Status::ReadyToClaim,
-         QuestView::Orbs => quest.status(now_ms).is_open() && quest.orb_total > 0,
-         QuestView::All => true,
+      .filter(|quest| {
+         match view {
+            QuestView::Active => quest.status(now_ms).is_open(),
+            QuestView::Ready => quest.status(now_ms) == Status::ReadyToClaim,
+            QuestView::Orbs => quest.status(now_ms).is_open() && quest.orb_total > 0,
+            QuestView::All => true,
+         }
       })
       .collect::<Vec<_>>();
    selected.sort_by(|left, right| {
-      let view_rank = |quest: &Quest| match view {
-         QuestView::Active | QuestView::Orbs => match quest.status(now_ms) {
-            Status::InProgress => 0_u8,
-            Status::Available => 1,
-            Status::ReadyToClaim => 2,
-            Status::Claimed => 3,
-            Status::Expired => 4,
-         },
-         QuestView::Ready => 0,
-         QuestView::All => match quest.status(now_ms) {
-            Status::InProgress => 0,
-            Status::Available => 1,
-            Status::ReadyToClaim => 2,
-            Status::Claimed => 3,
-            Status::Expired => 4,
-         },
+      let view_rank = |quest: &Quest| {
+         match view {
+            QuestView::Active | QuestView::Orbs => {
+               match quest.status(now_ms) {
+                  Status::InProgress => 0_u8,
+                  Status::Available => 1,
+                  Status::ReadyToClaim => 2,
+                  Status::Claimed => 3,
+                  Status::Expired => 4,
+               }
+            },
+            QuestView::Ready => 0,
+            QuestView::All => {
+               match quest.status(now_ms) {
+                  Status::InProgress => 0,
+                  Status::Available => 1,
+                  Status::ReadyToClaim => 2,
+                  Status::Claimed => 3,
+                  Status::Expired => 4,
+               }
+            },
+         }
       };
       let by_orbs = if view == QuestView::Orbs {
          right.orb_total.cmp(&left.orb_total)
@@ -468,7 +512,8 @@ pub fn select_quests<'a>(quests: &'a [Quest], view: QuestView, now_ms: u64) -> V
       by_orbs
          .then_with(|| view_rank(left).cmp(&view_rank(right)))
          .then_with(|| {
-            left.expires_at_ms
+            left
+               .expires_at_ms
                .unwrap_or(i64::MAX)
                .cmp(&right.expires_at_ms.unwrap_or(i64::MAX))
          })
@@ -495,7 +540,7 @@ pub fn summary_line(quests: &[Quest], now_ms: u64) -> String {
             && quest.status(now_ms) != Status::Expired
       })
       .map(|quest| quest.orb_total)
-      .sum::<u64>();
+      .fold(0_u64, u64::saturating_add);
    let active_label = if active == 1 { "quest" } else { "quests" };
    if orbs > 0 {
       format!("{active} active {active_label} · {ready} ready to claim · {orbs} Orbs listed")
@@ -506,7 +551,9 @@ pub fn summary_line(quests: &[Quest], now_ms: u64) -> String {
 
 pub fn empty_message(view: QuestView) -> &'static str {
    match view {
-      QuestView::Active => "No active quests. Quests you have not started or finished show up here.",
+      QuestView::Active => {
+         "No active quests. Quests you have not started or finished show up here."
+      },
       QuestView::Ready => "Nothing is waiting to be claimed.",
       QuestView::Orbs => "No active quests list Orb rewards.",
       QuestView::All => "Discord did not return any quests for this account.",
@@ -536,6 +583,8 @@ mod tests {
             current: 0.0,
          }],
          expires_at_ms: expires,
+         rewards_expire_at_ms: None,
+         all_required: false,
          enrolled: false,
          completed: false,
          claimed: false,
@@ -673,6 +722,49 @@ mod tests {
       assert_eq!(sample.status(now), Status::ReadyToClaim);
       sample.claimed = true;
       assert_eq!(sample.status(now), Status::Claimed);
+   }
+
+   #[test]
+   fn finished_quests_follow_the_reward_deadline() {
+      let now = 10_000;
+      let mut sample = quest("1", "Sample", Some(5_000), 0);
+      sample.completed = true;
+      assert_eq!(sample.status(now), Status::ReadyToClaim);
+      assert_eq!(sample.deadline_ms(), Some(5_000));
+      sample.rewards_expire_at_ms = Some(20_000);
+      assert_eq!(sample.status(now), Status::ReadyToClaim);
+      assert_eq!(sample.deadline_ms(), Some(20_000));
+      sample.rewards_expire_at_ms = Some(10_000);
+      assert_eq!(sample.status(now), Status::Expired);
+      assert_eq!(sample.deadline_ms(), Some(10_000));
+      sample.claimed = true;
+      assert_eq!(sample.status(now), Status::Claimed);
+      sample.claimed = false;
+      sample.completed = false;
+      assert_eq!(sample.deadline_ms(), Some(5_000));
+   }
+
+   #[test]
+   fn lists_the_other_tasks_a_quest_still_needs() {
+      let task = |key: &str, target: f64, current: f64| Task {
+         key: key.to_owned(),
+         target,
+         current,
+      };
+      let mut sample = quest("1", "Sample", None, 0);
+      sample.all_required = true;
+      sample.tasks = vec![
+         task("PLAY_ON_DESKTOP", 900.0, 300.0),
+         task("WATCH_VIDEO", 60.0, 60.0),
+         task("PLAY_ACTIVITY", 600.0, 10.0),
+      ];
+      assert_eq!(sample.primary_task().unwrap().key, "WATCH_VIDEO");
+      let left = sample
+         .remaining_required()
+         .iter()
+         .map(|task| task.key.as_str())
+         .collect::<Vec<_>>();
+      assert_eq!(left, ["PLAY_ON_DESKTOP", "PLAY_ACTIVITY"]);
    }
 
    #[test]

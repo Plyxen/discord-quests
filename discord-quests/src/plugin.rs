@@ -1,5 +1,8 @@
 use std::{
-   cell::RefCell,
+   cell::{
+      Cell,
+      RefCell,
+   },
    collections::{
       HashMap,
       HashSet,
@@ -87,6 +90,9 @@ use crate::model::{
 
 const QUEST_PATH: &str = "/quests/@me";
 const PAGE_TITLE: &str = "Discord Quests";
+/// How often the quests are asked for before the board gives up on an answer
+/// for the account in front.
+const FETCH_TRIES: usize = 3;
 const VIEWS: [QuestView; 4] = [
    QuestView::Active,
    QuestView::Ready,
@@ -103,22 +109,44 @@ enum Hook {
    FilterAll,
    Refresh,
    QuestsCommand,
+   /// The background loop of the auto settings.
+   Auto,
 }
 
 struct Board {
-   _mounted: Mounted,
-   scroll:   Node,
-   list:     Node,
-   summary:  Node,
-   filters:  [(QuestView, Node); 4],
-   view:     QuestView,
-   quests:   Vec<Quest>,
+   _mounted:    Mounted,
+   scroll:      Node,
+   list:        Node,
+   summary:     Node,
+   filters:     [(QuestView, Node); 4],
+   view:        QuestView,
+   /// The account the quests belong to.
+   account:     Option<u64>,
+   quests:      Vec<Quest>,
+   generation:  u64,
+   /// Counts Refresh presses, so only the newest one writes its result.
+   refresh_seq: u64,
+   /// Fixed for the board's whole life, so its countdown loop stops when
+   /// another board replaces it.
+   lifetime:    u64,
 }
 
 thread_local! {
    static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
    static BOARD: RefCell<Option<Board>> = const { RefCell::new(None) };
    static AUTO: RefCell<AutoState> = RefCell::new(AutoState::default());
+   /// The request to open the board that is still waiting for its quests.
+   static OPENING: Cell<Option<u64>> = const { Cell::new(None) };
+   static LAST_ID: Cell<u64> = const { Cell::new(0) };
+   /// How many account switches the plugin was told of.
+   static SWITCHES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// A number no board or request to open one had before.
+fn fresh_id() -> u64 {
+   let id = LAST_ID.get().wrapping_add(1);
+   LAST_ID.set(id);
+   id
 }
 
 #[derive(Debug)]
@@ -126,6 +154,8 @@ enum FetchError {
    Request,
    Http(u16),
    Data,
+   /// Every answer was for another account than the one in front.
+   Account,
 }
 
 impl FetchError {
@@ -139,7 +169,8 @@ impl FetchError {
             "Discord is rate limiting quest requests. Try again in a little while.".to_owned()
          },
          Self::Http(401 | 403) => {
-            "Discord did not allow this session to read your quests. Try again once the client has finished loading."
+            "Discord did not allow this session to read your quests. Try again once the client has \
+             finished loading."
                .to_owned()
          },
          Self::Http(status) if (500..600).contains(status) => {
@@ -150,6 +181,9 @@ impl FetchError {
          },
          Self::Data => {
             "Discord returned quest data in a format this plugin doesn't understand.".to_owned()
+         },
+         Self::Account => {
+            "Discord answered for another account. Try again in a little while.".to_owned()
          },
       }
    }
@@ -196,16 +230,48 @@ async fn fetch_quest_entries() -> Result<Vec<Value>, FetchError> {
       return Err(FetchError::Http(response.status));
    }
    let json = Value::parse(&response.body).ok_or(FetchError::Data)?;
-   Ok(json.get("quests").ok_or(FetchError::Data)?.items())
+   let quests = json.get("quests").ok_or(FetchError::Data)?;
+   if quests.kind() != sunbird::plugin::json::Kind::Array {
+      return Err(FetchError::Data);
+   }
+   Ok(quests.items())
 }
 
-async fn fetch_quests() -> Result<Vec<Quest>, FetchError> {
+/// The quests Discord lists, and the account they belong to when one of them
+/// was accepted, since only an accepted quest names its user.
+async fn fetch_quests() -> Result<(Vec<Quest>, Option<u64>), FetchError> {
    let entries = fetch_quest_entries().await?;
-   Ok(entries
+   let owner = entries.iter().find_map(|entry| {
+      first_value(entry, &[&["user_status", "user_id"], &[
+         "userStatus",
+         "userId",
+      ]])?
+      .unsigned()
+   });
+   let quests = entries
       .iter()
       .enumerate()
       .map(|(index, entry)| parse_quest(entry, index))
-      .collect())
+      .collect();
+   Ok((quests, owner))
+}
+
+/// The quests of the account in front, and that account. It asks again when
+/// the answer is another account's, or when another account came to the front
+/// before it, even if the first one is back by then.
+async fn fetch_front_quests() -> (Option<u64>, Result<Vec<Quest>, FetchError>) {
+   for _ in 0..FETCH_TRIES {
+      let account = current_user();
+      let switches = SWITCHES.get();
+      let answer = fetch_quests().await;
+      let switched = current_user() != account || SWITCHES.get() != switches;
+      let owner = answer.as_ref().ok().and_then(|(_, owner)| *owner);
+      let foreign = owner.is_some() && account.is_some() && owner != account;
+      if !switched && !foreign {
+         return (account, answer.map(|(quests, _)| quests));
+      }
+   }
+   (current_user(), Err(FetchError::Account))
 }
 
 fn parse_quest(entry: &Value, index: usize) -> Quest {
@@ -217,7 +283,10 @@ fn parse_quest(entry: &Value, index: usize) -> Quest {
       &["config", "messages", "gameTitle"],
       &["config", "messages", "name"],
    ]);
-   let name = clean_label(raw_name.as_deref().unwrap_or("Untitled quest"), "Untitled quest");
+   let name = clean_label(
+      raw_name.as_deref().unwrap_or("Untitled quest"),
+      "Untitled quest",
+   );
    let config = entry.get("config");
    let (rewards, orb_total) = config
       .as_ref()
@@ -225,13 +294,22 @@ fn parse_quest(entry: &Value, index: usize) -> Quest {
       .unwrap_or_else(|| (Vec::new(), 0));
 
    let status = first_value(entry, &[&["user_status"], &["userStatus"]]);
-   let tasks = config
+   let (tasks, all_required) = config
       .as_ref()
       .map(|config| parse_tasks(config, status.as_ref()))
       .unwrap_or_default();
    let expires_at_ms = config
       .as_ref()
       .and_then(|config| first_text(config, &[&["expires_at"], &["expiresAt"]]))
+      .and_then(|raw| parse_timestamp_ms(&raw));
+   let rewards_expire_at_ms = config
+      .as_ref()
+      .and_then(|config| {
+         first_text(config, &[&["rewards_config", "rewards_expire_at"], &[
+            "rewardsConfig",
+            "rewardsExpireAt",
+         ]])
+      })
       .and_then(|raw| parse_timestamp_ms(&raw));
    let status_flag = |paths: &[&[&str]]| {
       status
@@ -254,6 +332,8 @@ fn parse_quest(entry: &Value, index: usize) -> Quest {
       orb_total,
       tasks,
       expires_at_ms,
+      rewards_expire_at_ms,
+      all_required,
       enrolled,
       completed,
       claimed,
@@ -271,16 +351,13 @@ fn parse_rewards(config: &Value) -> (Vec<Reward>, u64) {
    let mut parsed = Vec::new();
    let mut total = 0_u64;
    for reward in entries {
-      let orbs = non_empty_number(first_number(&reward, &[
-         &["orb_quantity"],
-         &["orbQuantity"],
-      ]))
+      let orbs = non_empty_number(first_number(&reward, &[&["orb_quantity"], &[
+         "orbQuantity",
+      ]]))
       .map_or(0, |amount| amount.round() as u64);
-      let raw_name = first_text(&reward, &[
-         &["messages", "name"],
-         &["name"],
-         &["messages", "title"],
-      ]);
+      let raw_name = first_text(&reward, &[&["messages", "name"], &["name"], &[
+         "messages", "title",
+      ]]);
       let has_name = raw_name.is_some();
       let name = match raw_name {
          Some(raw) => clean_label(&raw, "Reward"),
@@ -295,25 +372,33 @@ fn parse_rewards(config: &Value) -> (Vec<Reward>, u64) {
    (parsed, total)
 }
 
-fn parse_tasks(config: &Value, status: Option<&Value>) -> Vec<Task> {
+/// The quest's tasks, and whether all of them are needed rather than any one.
+fn parse_tasks(config: &Value, status: Option<&Value>) -> (Vec<Task>, bool) {
    let mut entries = Vec::new();
-   for key in ["task_config_v2", "taskConfigV2", "task_config", "taskConfig"] {
+   let mut all_required = false;
+   for key in [
+      "task_config_v2",
+      "taskConfigV2",
+      "task_config",
+      "taskConfig",
+   ] {
       if let Some(tasks) = field(config, &[key, "tasks"]) {
          let found = tasks.entries();
          if !found.is_empty() {
             entries = found;
+            all_required = first_text(config, &[&[key, "join_operator"], &[key, "joinOperator"]])
+               .is_some_and(|join| join.eq_ignore_ascii_case("and"));
             break;
          }
       }
    }
    let stream_progress = status.and_then(|status| {
-      non_empty_number(first_number(status, &[
-         &["stream_progress_seconds"],
-         &["streamProgressSeconds"],
-      ]))
+      non_empty_number(first_number(status, &[&["stream_progress_seconds"], &[
+         "streamProgressSeconds",
+      ]]))
    });
    let progress = status.and_then(|status| status.get("progress"));
-   entries
+   let tasks = entries
       .into_iter()
       .map(|(key, task)| {
          let target = first_number(&task, &[&["target"]]).unwrap_or(0.0);
@@ -332,7 +417,8 @@ fn parse_tasks(config: &Value, status: Option<&Value>) -> Vec<Task> {
             current,
          }
       })
-      .collect()
+      .collect();
+   (tasks, all_required)
 }
 
 const fn stack(gap: Space, align: Align, wrap: bool) -> Stack {
@@ -374,11 +460,7 @@ const fn view_tag(view: QuestView) -> Hook {
    }
 }
 
-fn build_quest_list(
-   quests: &[Quest],
-   view: QuestView,
-   now_ms: u64,
-) -> Result<Node, String> {
+fn build_quest_list(quests: &[Quest], view: QuestView, now_ms: u64) -> Result<Node, String> {
    let list = Node::create(
       0,
       &Component::Column(stack(Space::Md, Align::Stretch, false)),
@@ -425,11 +507,22 @@ fn build_quest_list(
 
       let mut meta = vec![status.label().to_owned(), quest.reward_text()];
       if status != Status::Claimed {
-         meta.push(deadline_text(quest.expires_at_ms, now_ms));
+         meta.push(deadline_text(quest.deadline_ms(), now_ms));
       }
-      let other = quest.other_task_labels();
-      if !other.is_empty() {
-         meta.push(format!("Other options: {}", other.join(", ")));
+      if quest.all_required {
+         let needed = quest
+            .remaining_required()
+            .iter()
+            .map(|task| format!("{} {}", action_label(&task.key), task_progress(task, false)))
+            .collect::<Vec<_>>();
+         if !quest.completed && !needed.is_empty() {
+            meta.push(format!("Also needed: {}", needed.join(", ")));
+         }
+      } else {
+         let other = quest.other_task_labels();
+         if !other.is_empty() {
+            meta.push(format!("Other options: {}", other.join(", ")));
+         }
       }
       card.insert(&text_node(&meta.join(" · "), TextStyle::Muted)?, None);
       list.insert(&card, None);
@@ -440,9 +533,10 @@ fn build_quest_list(
 fn rerender(board: &mut Board) -> Result<(), String> {
    let now_ms = now();
    let new_list = build_quest_list(&board.quests, board.view, now_ms)?;
-   let _ = board
-      .summary
-      .update(&text_component(&summary_line(&board.quests, now_ms), TextStyle::Muted));
+   let _ = board.summary.update(&text_component(
+      &summary_line(&board.quests, now_ms),
+      TextStyle::Muted,
+   ));
    for (view, node) in &board.filters {
       let _ = node.update(&filter_button(*view, *view == board.view));
    }
@@ -452,7 +546,7 @@ fn rerender(board: &mut Board) -> Result<(), String> {
    Ok(())
 }
 
-fn open_board(quests: Vec<Quest>, view: QuestView) -> Result<(), String> {
+fn open_board(account: Option<u64>, quests: Vec<Quest>, view: QuestView) -> Result<(), String> {
    let now_ms = now();
    let root = Node::create(
       Hook::Root.into(),
@@ -461,11 +555,8 @@ fn open_board(quests: Vec<Quest>, view: QuestView) -> Result<(), String> {
    .map_err(ui_error)?;
    root.insert(&text_node("Your quests", TextStyle::Heading)?, None);
 
-   let filter_row = Node::create(
-      0,
-      &Component::Row(stack(Space::Sm, Align::Center, true)),
-   )
-   .map_err(ui_error)?;
+   let filter_row =
+      Node::create(0, &Component::Row(stack(Space::Sm, Align::Center, true))).map_err(ui_error)?;
    let mut filters = Vec::with_capacity(VIEWS.len());
    for candidate in VIEWS {
       let node = Node::create(
@@ -480,10 +571,10 @@ fn open_board(quests: Vec<Quest>, view: QuestView) -> Result<(), String> {
       &Node::create(
          Hook::Refresh.into(),
          &Component::Button(Button {
-            label: "Refresh".to_owned(),
-            icon: None,
-            style: ButtonStyle::Secondary,
-            active: false,
+            label:    "Refresh".to_owned(),
+            icon:     None,
+            style:    ButtonStyle::Secondary,
+            active:   false,
             disabled: false,
          }),
       )
@@ -521,6 +612,12 @@ fn open_board(quests: Vec<Quest>, view: QuestView) -> Result<(), String> {
    let filters = filters
       .try_into()
       .map_err(|_| "Could not build the quest filters".to_owned())?;
+   let generation = BOARD.with_borrow(|slot| {
+      slot
+         .as_ref()
+         .map_or(0, |board| board.generation.wrapping_add(1))
+   });
+   let lifetime = fresh_id();
    BOARD.set(Some(Board {
       _mounted: mounted,
       scroll,
@@ -528,23 +625,34 @@ fn open_board(quests: Vec<Quest>, view: QuestView) -> Result<(), String> {
       summary,
       filters,
       view,
+      account,
       quests,
+      generation,
+      refresh_seq: 0,
+      lifetime,
    }));
+   defer(Hook::Root.into(), lifetime);
    Ok(())
 }
 
-fn show_board(quests: Vec<Quest>, view: QuestView) -> Result<(), String> {
-   if BOARD.with_borrow(|slot| slot.is_some()) {
+fn show_board(account: Option<u64>, quests: Vec<Quest>, view: QuestView) -> Result<(), String> {
+   let same_account =
+      BOARD.with_borrow(|slot| slot.as_ref().is_some_and(|board| board.account == account));
+   if same_account {
       BOARD.with_borrow_mut(|slot| {
          let Some(board) = slot.as_mut() else {
             return Ok(());
          };
+         board.generation = board.generation.wrapping_add(1);
          board.quests = quests;
          board.view = view;
          rerender(board)
       })
    } else {
-      open_board(quests, view)
+      // A board with another account's quests goes before its successor is
+      // built, so they can't stay on screen when that fails.
+      drop(BOARD.take());
+      open_board(account, quests, view)
    }
 }
 
@@ -557,23 +665,44 @@ fn change_view(view: QuestView) {
       rerender(board)
    });
    if let Err(error) = result {
-      write(Level::Warn, &format!("could not redraw the quest board: {error}"));
+      write(
+         Level::Warn,
+         &format!("could not redraw the quest board: {error}"),
+      );
       toast("Could not redraw the quest board");
    }
 }
 
 async fn refresh_board() {
-   match fetch_quests().await {
+   // A second Refresh can finish before the first: only the newest one, on
+   // the same board, may write. The counters start over with each board, so
+   // the lifetime tells a reopened board from the one that asked.
+   let started = BOARD.with_borrow_mut(|slot| {
+      slot.as_mut().map(|board| {
+         board.refresh_seq = board.refresh_seq.wrapping_add(1);
+         (board.lifetime, board.generation, board.refresh_seq)
+      })
+   });
+   let (account, quests) = fetch_front_quests().await;
+   let now = BOARD.with_borrow(|slot| {
+      slot
+         .as_ref()
+         .map(|board| (board.lifetime, board.generation, board.refresh_seq))
+   });
+   if now != started {
+      return;
+   }
+   match quests {
       Ok(quests) => {
-         let result = BOARD.with_borrow_mut(|slot| {
-            let Some(board) = slot.as_mut() else {
-               return Ok(());
-            };
-            board.quests = quests;
-            rerender(board)
-         });
+         let Some(view) = BOARD.with_borrow(|slot| slot.as_ref().map(|board| board.view)) else {
+            return;
+         };
+         let result = show_board(account, quests, view);
          if let Err(error) = result {
-            write(Level::Warn, &format!("could not redraw the quest board: {error}"));
+            write(
+               Level::Warn,
+               &format!("could not redraw the quest board: {error}"),
+            );
             toast("Could not redraw the quest board");
          }
       },
@@ -587,19 +716,21 @@ async fn refresh_board() {
 fn command_shape() -> CommandShape {
    let choices = VIEWS
       .iter()
-      .map(|view| OptionChoice {
-         name:  view.label().to_owned(),
-         value: ChoiceValue::Text(view.label().to_ascii_lowercase()),
+      .map(|view| {
+         OptionChoice {
+            name:  view.label().to_owned(),
+            value: ChoiceValue::Text(view.label().to_ascii_lowercase()),
+         }
       })
       .collect();
    CommandShape::Options(vec![CommandOption {
-      name:        "view".to_owned(),
+      name: "view".to_owned(),
       description: "Which quests to show (default: Active)".to_owned(),
-      kind:        OptionKind::Text,
-      required:    false,
+      kind: OptionKind::Text,
+      required: false,
       choices,
-      min_length:  Some(3),
-      max_length:  Some(6),
+      min_length: Some(3),
+      max_length: Some(6),
       ..Default::default()
    }])
 }
@@ -608,18 +739,28 @@ fn chosen_view(invocation: &Invocation) -> QuestView {
    invocation
       .arguments
       .iter()
-      .find_map(|argument| match &argument.value {
-         OptionValue::Text(value) if argument.name == "view" => QuestView::from_arg(value),
-         _ => None,
+      .find_map(|argument| {
+         match &argument.value {
+            OptionValue::Text(value) if argument.name == "view" => QuestView::from_arg(value),
+            _ => None,
+         }
       })
       .unwrap_or(QuestView::Active)
 }
 
 async fn open_from_entry(view: QuestView) -> Outcome {
-   match fetch_quests().await {
+   let request = fresh_id();
+   OPENING.set(Some(request));
+   let (account, quests) = fetch_front_quests().await;
+   if OPENING.get() != Some(request) {
+      // The board was asked for again meanwhile, and that request shows it.
+      return Outcome::None;
+   }
+   OPENING.set(None);
+   match quests {
       Ok(quests) => {
          let count = quests.len();
-         match show_board(quests, view) {
+         match show_board(account, quests, view) {
             Ok(()) => {
                write(
                   Level::Info,
@@ -632,9 +773,7 @@ async fn open_from_entry(view: QuestView) -> Outcome {
                   Level::Warn,
                   &format!("could not open the quest board: {error}"),
                );
-               Outcome::Reply(format!(
-                  "Discord Quests couldn't open the board ({error})."
-               ))
+               Outcome::Reply(format!("Discord Quests couldn't open the board ({error})."))
             },
          }
       },
@@ -644,7 +783,6 @@ async fn open_from_entry(view: QuestView) -> Outcome {
       },
    }
 }
-
 
 const AUTO_ACCEPT_KEY: &str = "auto_accept";
 const AUTO_COMPLETE_KEY: &str = "auto_complete";
@@ -1599,17 +1737,16 @@ async fn auto_loop() {
 
 struct DiscordQuests;
 
-
 #[sunbird_sdk::plugin(
    tags: Hook,
    grants: [discord_read, discord_write, http],
    description: "Quest board with optional auto-accept and auto-complete (including stream and achievement activities) for Orb quests",
-   version: "0.4.0",
+   version: "0.4.1",
    author: "Plyxen",
 )]
 impl Plugin for DiscordQuests {
    async fn init() -> Result<(), String> {
-      defer(0, 0);
+      defer(Hook::Auto.into(), 0);
       let command = declare_command(
          Hook::QuestsCommand.into(),
          "quests",
@@ -1680,16 +1817,23 @@ impl Plugin for DiscordQuests {
       Ok(())
    }
 
-   async fn deferred(_tag: Hook, _id: u64) {
-      auto_loop().await;
+   async fn invoked(_tag: Hook, invocation: Invocation, _place: Place) -> Outcome {
+      open_from_entry(chosen_view(&invocation)).await
    }
 
-   async fn invoked(
-      _tag: Hook,
-      invocation: Invocation,
-      _place: Place,
-   ) -> Outcome {
-      open_from_entry(chosen_view(&invocation)).await
+   async fn account_switched(user: u64) {
+      SWITCHES.set(SWITCHES.get().wrapping_add(1));
+      // Closes a board with the account before's quests, and opens it again
+      // as `user` unless a request to open it is waiting already.
+      let closed = BOARD
+         .with_borrow_mut(|slot| slot.take_if(|board| board.account != Some(user)))
+         .map(|board| board.view);
+      if let Some(view) = closed
+         && OPENING.get().is_none()
+         && let Outcome::Reply(message) = open_from_entry(view).await
+      {
+         toast(&message);
+      }
    }
 
    async fn setting_pressed(key: String) {
@@ -1703,6 +1847,8 @@ impl Plugin for DiscordQuests {
    async fn ui_event(tag: Hook, event: Event, _place: Place) {
       if matches!(event, Event::Dismissed) {
          if tag == Hook::Root {
+            // Closing the board also calls off a request to show it.
+            OPENING.set(None);
             BOARD.with_borrow_mut(|slot| *slot = None);
          }
          return;
@@ -1716,7 +1862,42 @@ impl Plugin for DiscordQuests {
          Hook::FilterOrbs => change_view(QuestView::Orbs),
          Hook::FilterAll => change_view(QuestView::All),
          Hook::Refresh => refresh_board().await,
-         Hook::Root | Hook::QuestsCommand => {},
+         Hook::Root | Hook::QuestsCommand | Hook::Auto => {},
+      }
+   }
+
+   async fn deferred(tag: Hook, lifetime: u64) {
+      if tag == Hook::Auto {
+         auto_loop().await;
+         return;
+      }
+      if tag != Hook::Root {
+         return;
+      }
+      loop {
+         // Each board starts its own loop; the loop ends with its board, even
+         // when a new board is already open.
+         let open = BOARD.with_borrow(|slot| {
+            slot
+               .as_ref()
+               .is_some_and(|board| board.lifetime == lifetime)
+         });
+         if !open {
+            return;
+         }
+         let result = BOARD.with_borrow_mut(|slot| {
+            let Some(board) = slot.as_mut().filter(|board| board.lifetime == lifetime) else {
+               return Ok(());
+            };
+            rerender(board)
+         });
+         if let Err(error) = result {
+            write(
+               Level::Warn,
+               &format!("could not tick the quest board: {error}"),
+            );
+         }
+         sleep(60_000).await;
       }
    }
 }
